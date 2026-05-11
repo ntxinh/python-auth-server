@@ -1,0 +1,4112 @@
+# Python OAuth2 Auth Server Scaffold — Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Stand up a multi-tenant OAuth 2.0 authorization server on Python 3.14 + FastAPI + PostgreSQL implementing the flows in `api.md` (discovery, JWKS, `/connect/token` with password / client_credentials / refresh_token / ticket_exchange grants, `/api/v1/sso/generate-ticket`).
+
+**Architecture:** Hybrid Clean + Vertical Slice + CQRS. `src/app/core/` for cross-cutting infra, `src/app/features/<feature>/{api,application,domain,infrastructure}/` for vertical slices. Light in-process mediator dispatches Command/Query objects through a pipeline. Multi-tenancy via shared DB + `tenant_id` column + SQLAlchemy event hook.
+
+**Tech Stack:** Python 3.14, uv, FastAPI, async SQLAlchemy 2 + asyncpg, Alembic, Authlib, passlib[argon2], structlog (loguru sink), pydantic-settings, Postgres 16. Docker multi-stage + docker compose. GitHub Actions for lint / mypy / alembic drift / pip-audit / GHCR push.
+
+**Verification:** No automated test suite (per spec §2). Each phase's verification step uses `curl`, `uvicorn`, or `docker compose` to exercise the feature manually. Reference spec: `docs/superpowers/specs/2026-05-11-python-auth-server-scaffold-design.md`.
+
+---
+
+## File Structure Overview
+
+Files created or modified, grouped by responsibility:
+
+| File | Responsibility |
+|---|---|
+| `pyproject.toml`, `uv.lock`, `.python-version` | uv project + tool config (ruff, mypy) |
+| `.env.example`, `.gitignore`, `.dockerignore`, `README.md` | Project meta |
+| `Dockerfile`, `docker-compose.yml`, `docker-compose.override.yml` | Container |
+| `alembic.ini`, `migrations/env.py`, `migrations/script.py.mako`, `migrations/versions/0001_initial.py` | DB migrations |
+| `.github/workflows/ci.yml`, `release.yml` | CI/CD |
+| `src/app/__init__.py`, `src/app/main.py`, `src/app/settings.py` | App entry + config |
+| `src/app/core/db/{__init__.py,engine.py,session.py,base.py,tenancy_hook.py}` | DB infra + tenant filter hook |
+| `src/app/core/logging/{__init__.py,setup.py,loguru_sink.py,context.py}` | structlog config, loguru sink, contextvars |
+| `src/app/core/security/{__init__.py,password.py,jwt.py,jwks.py,client_auth.py,keys.py}` | Argon2id, JWT sign/verify, JWKS endpoint helpers, client auth methods |
+| `src/app/core/tenancy/{__init__.py,context.py,resolver.py,middleware.py}` | TenantContext + middleware + resolver |
+| `src/app/core/mediator/{__init__.py,base.py,registry.py,pipeline.py}` | CQRS base classes, registry, pipeline behaviors |
+| `src/app/core/ratelimit/{__init__.py,bucket.py,dependency.py}` | PG token-bucket + FastAPI dependency |
+| `src/app/core/middleware/{__init__.py,request_id.py,access_log.py}` | Request ID + access log middleware |
+| `src/app/core/errors/{__init__.py,exceptions.py,handlers.py}` | AppError hierarchy + RFC 7807 + OAuth error formatters |
+| `src/app/core/openapi/{__init__.py,schema.py}` | Custom OpenAPI doc |
+| `src/app/core/versioning/{__init__.py,router.py}` | `/api/v1` router factory |
+| `src/app/features/tenants/{__init__.py,domain/entities.py,infrastructure/models.py,infrastructure/repository.py}` | Tenant entity + repo |
+| `src/app/features/users/{__init__.py,domain/entities.py,infrastructure/models.py,infrastructure/repository.py}` | User entity + repo |
+| `src/app/features/clients/{__init__.py,domain/entities.py,infrastructure/models.py,infrastructure/repository.py}` | OAuth client entity + repo |
+| `src/app/features/scopes/{__init__.py,infrastructure/models.py,infrastructure/repository.py}` | Scope catalog table |
+| `src/app/features/auth/api/{__init__.py,discovery.py,jwks.py,token.py}` | OAuth endpoints |
+| `src/app/features/auth/application/grants/{__init__.py,password.py,client_credentials.py,refresh.py,ticket_exchange.py}` | Authlib grant classes |
+| `src/app/features/auth/application/queries/discovery.py` | Discovery query handler |
+| `src/app/features/auth/application/commands/issue_token.py` | Token issuance command + handler |
+| `src/app/features/auth/domain/tokens.py` | AccessToken / RefreshToken value objects |
+| `src/app/features/auth/infrastructure/{__init__.py,models.py,authlib_server.py,refresh_repository.py}` | refresh_tokens table, Authlib server wire-up |
+| `src/app/features/sso/{__init__.py,api/router.py,application/generate_ticket.py,domain/entities.py,infrastructure/{models.py,repository.py}}` | SSO ticket endpoint + storage |
+| `src/app/features/health/router.py` | `/health`, `/ready` |
+| `src/app/lifespan.py` | Startup: structlog, DB ping, signing key, seed, purger |
+
+---
+
+## Phase A — Project skeleton & tooling
+
+### Task A1: Initialize uv project + Python 3.14
+
+**Files:**
+- Create: `pyproject.toml`
+- Create: `.python-version`
+- Create: `uv.lock` (generated by uv)
+
+- [ ] **Step 1: Create `.python-version`**
+
+```
+3.14
+```
+
+- [ ] **Step 2: Create `pyproject.toml`**
+
+```toml
+[project]
+name = "python-auth-server"
+version = "0.1.0"
+description = "Multi-tenant OAuth 2.0 authorization server"
+readme = "README.md"
+requires-python = ">=3.14"
+authors = [{ name = "ntxinh", email = "xinh.nguyen@evizi.com" }]
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.32",
+  "pydantic>=2.9",
+  "pydantic-settings>=2.6",
+  "sqlalchemy[asyncio]>=2.0",
+  "asyncpg>=0.30",
+  "alembic>=1.14",
+  "authlib>=1.3",
+  "cryptography>=43",
+  "passlib[argon2]>=1.7",
+  "argon2-cffi>=23.1",
+  "structlog>=24",
+  "loguru>=0.7",
+  "python-ulid>=3",
+  "uuid7>=0.1",
+  "orjson>=3.10",
+  "httpx>=0.27",
+  "email-validator>=2.2",
+]
+
+[dependency-groups]
+dev = [
+  "ruff>=0.7",
+  "mypy>=1.13",
+  "types-passlib",
+  "pip-audit>=2.7",
+]
+
+[tool.uv]
+package = true
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/app"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "N", "RUF"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"migrations/**" = ["E", "F", "I", "B", "N"]
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+plugins = ["pydantic.mypy"]
+files = ["src"]
+
+[[tool.mypy.overrides]]
+module = ["authlib.*", "passlib.*"]
+ignore_missing_imports = true
+```
+
+- [ ] **Step 3: Sync deps and create lockfile**
+
+Run: `uv sync`
+Expected: `Resolved N packages` + `.venv/` created + `uv.lock` written.
+
+- [ ] **Step 4: Commit**
+
+```bash
+git add pyproject.toml uv.lock .python-version
+git commit -m "chore: bootstrap uv project on python 3.14"
+```
+
+### Task A2: `.gitignore`, `.dockerignore`, `.env.example`, `README.md`
+
+**Files:**
+- Create: `.gitignore`
+- Create: `.dockerignore`
+- Create: `.env.example`
+- Create: `README.md`
+
+- [ ] **Step 1: Write `.gitignore`**
+
+```gitignore
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+.env
+.env.local
+logs/
+pgdata/
+*.pem
+!example.pem
+.DS_Store
+.idea/
+.vscode/
+```
+
+- [ ] **Step 2: Write `.dockerignore`**
+
+```dockerignore
+.git
+.venv
+__pycache__
+*.pyc
+.ruff_cache
+.mypy_cache
+.pytest_cache
+docs
+.github
+logs
+pgdata
+*.pem
+.env
+.env.local
+README.md
+```
+
+- [ ] **Step 3: Write `.env.example`**
+
+```env
+# Runtime
+APP_ENV=dev
+APP_LOG_LEVEL=INFO
+APP_LOG_FORMAT=console
+
+# Server
+APP_HOST=0.0.0.0
+APP_PORT=5001
+APP_ISSUER_URL=http://localhost:5001/
+APP_CORS_ALLOW_ORIGINS=http://localhost:3000
+APP_CORS_ALLOW_CREDENTIALS=true
+
+# Database
+APP_DATABASE_URL=postgresql+asyncpg://app:app@postgres:5432/auth
+APP_DB_POOL_SIZE=10
+APP_DB_MAX_OVERFLOW=20
+
+# OAuth
+# Generate with:
+#   openssl genrsa -out private.pem 2048
+#   awk 'BEGIN{ORS="\\n"} {print}' private.pem
+# Then paste the single-line PEM as the value.
+APP_OAUTH_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n"
+APP_OAUTH_ACTIVE_KID=key-2026-05-11
+APP_ACCESS_TOKEN_TTL_SECONDS=5400
+APP_REFRESH_TOKEN_TTL_SECONDS=129600
+APP_TICKET_TTL_SECONDS=60
+APP_OAUTH_SCOPES_SUPPORTED=openid,offline_access,protected-api,cms:manage,isq:manage
+APP_DEFAULT_AUDIENCE=protected-api
+
+# Rate limit
+APP_RL_TOKEN_CAPACITY=10
+APP_RL_TOKEN_REFILL_PER_SEC=0.1666
+APP_RL_GENERAL_CAPACITY=100
+APP_RL_GENERAL_REFILL_PER_SEC=1.6666
+
+# Seed (only used on first boot if tenants table is empty)
+APP_SEED_ENABLED=true
+APP_SEED_TENANT_SLUG=lansongxanh
+APP_SEED_TENANT_NAME=Lan Song Xanh
+APP_SEED_ADMIN_EMAIL=admin@example.com
+APP_SEED_ADMIN_PASSWORD=ChangeMe!123
+APP_SEED_CLIENT_ID=default-client
+APP_SEED_CLIENT_SECRET=default-client-secret
+```
+
+- [ ] **Step 4: Write `README.md`**
+
+```markdown
+# python-auth-server
+
+Multi-tenant OAuth 2.0 authorization server.
+
+## Quickstart
+
+```bash
+# 1. Generate an RS256 keypair
+openssl genrsa -out private.pem 2048
+PEM=$(awk 'BEGIN{ORS="\\n"} {print}' private.pem)
+
+# 2. Copy env template
+cp .env.example .env
+# edit .env, set APP_OAUTH_PRIVATE_KEY to "$PEM" (with quotes)
+
+# 3. Run
+docker compose up --build
+```
+
+The server boots on `http://localhost:5001`, runs migrations, and seeds a
+default tenant + admin user + OAuth client from env vars.
+
+## Smoke test
+
+```bash
+curl http://localhost:5001/.well-known/openid-configuration
+curl http://localhost:5001/.well-known/jwks
+curl -X POST http://localhost:5001/connect/token \
+  -H 'content-type: application/x-www-form-urlencoded' \
+  -H 'x-tenant-id: lansongxanh' \
+  -d 'grant_type=password' \
+  -d 'client_id=default-client' \
+  -d 'client_secret=default-client-secret' \
+  -d 'username=admin@example.com' \
+  -d 'password=ChangeMe!123' \
+  -d 'scope=protected-api offline_access'
+```
+
+See `api.md` for all supported flows.
+
+## Design
+
+- Spec: `docs/superpowers/specs/2026-05-11-python-auth-server-scaffold-design.md`
+- Plan: `docs/superpowers/plans/2026-05-11-python-auth-server-scaffold.md`
+```
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add .gitignore .dockerignore .env.example README.md
+git commit -m "chore: add gitignore, dockerignore, env example, README"
+```
+
+### Task A3: Create source tree skeleton
+
+**Files:**
+- Create: `src/app/__init__.py`
+- Create: `src/app/core/__init__.py`
+- Create: `src/app/core/{db,logging,security,tenancy,mediator,ratelimit,middleware,errors,openapi,versioning}/__init__.py`
+- Create: `src/app/features/__init__.py`
+- Create: `src/app/features/{tenants,users,clients,scopes,auth,sso,health}/__init__.py`
+- Create: `src/app/features/auth/{api,application,domain,infrastructure}/__init__.py`
+- Create: `src/app/features/auth/application/{commands,queries,grants,handlers}/__init__.py`
+- Create: `src/app/features/sso/{api,application,domain,infrastructure}/__init__.py`
+- Create: `src/app/features/tenants/{domain,infrastructure}/__init__.py`
+- Create: `src/app/features/users/{domain,infrastructure}/__init__.py`
+- Create: `src/app/features/clients/{domain,infrastructure}/__init__.py`
+- Create: `src/app/features/scopes/infrastructure/__init__.py`
+
+- [ ] **Step 1: Create dirs + empty `__init__.py` files**
+
+```bash
+mkdir -p src/app/core/{db,logging,security,tenancy,mediator,ratelimit,middleware,errors,openapi,versioning}
+mkdir -p src/app/features/{tenants/{domain,infrastructure},users/{domain,infrastructure},clients/{domain,infrastructure},scopes/infrastructure}
+mkdir -p src/app/features/auth/{api,domain,infrastructure}
+mkdir -p src/app/features/auth/application/{commands,queries,grants,handlers}
+mkdir -p src/app/features/sso/{api,application,domain,infrastructure}
+mkdir -p src/app/features/health
+
+find src/app -type d -exec touch {}/__init__.py \;
+```
+
+- [ ] **Step 2: Verify tree**
+
+Run: `find src/app -type f -name '__init__.py' | wc -l`
+Expected: ≥ 30.
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add src/
+git commit -m "chore: scaffold src tree with empty __init__ files"
+```
+
+---
+
+## Phase B — Settings
+
+### Task B1: Implement `app.settings`
+
+**Files:**
+- Create: `src/app/settings.py`
+
+- [ ] **Step 1: Write `src/app/settings.py`**
+
+```python
+from functools import lru_cache
+from typing import Literal
+
+from pydantic import AnyHttpUrl, EmailStr, PostgresDsn, SecretStr, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="APP_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # Runtime
+    env: Literal["dev", "staging", "prod"] = "dev"
+    log_level: str = "INFO"
+    log_format: Literal["json", "console"] = "json"
+
+    # Server
+    host: str = "0.0.0.0"
+    port: int = 5001
+    issuer_url: AnyHttpUrl
+    cors_allow_origins: list[str] = []
+    cors_allow_credentials: bool = True
+
+    # Database
+    database_url: PostgresDsn
+    db_pool_size: int = 10
+    db_max_overflow: int = 20
+
+    # OAuth
+    oauth_private_key: SecretStr
+    oauth_active_kid: str
+    access_token_ttl_seconds: int = 5400
+    refresh_token_ttl_seconds: int = 129600
+    ticket_ttl_seconds: int = 60
+    oauth_scopes_supported: list[str] = [
+        "openid",
+        "offline_access",
+        "protected-api",
+        "cms:manage",
+        "isq:manage",
+    ]
+    default_audience: str = "protected-api"
+
+    # Rate limit
+    rl_token_capacity: int = 10
+    rl_token_refill_per_sec: float = 10 / 60
+    rl_general_capacity: int = 100
+    rl_general_refill_per_sec: float = 100 / 60
+
+    # Seed
+    seed_enabled: bool = True
+    seed_tenant_slug: str = "default"
+    seed_tenant_name: str = "Default Tenant"
+    seed_admin_email: EmailStr | None = None
+    seed_admin_password: SecretStr | None = None
+    seed_client_id: str = "default-client"
+    seed_client_secret: SecretStr | None = None
+
+    @field_validator("cors_allow_origins", "oauth_scopes_supported", mode="before")
+    @classmethod
+    def split_csv(cls, v: object) -> object:
+        if isinstance(v, str):
+            return [s.strip() for s in v.split(",") if s.strip()]
+        return v
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()  # type: ignore[call-arg]
+```
+
+- [ ] **Step 2: Smoke check it imports**
+
+Create a tmp file `_check.py`:
+
+```python
+import os
+os.environ.setdefault("APP_ISSUER_URL", "http://localhost:5001/")
+os.environ.setdefault("APP_DATABASE_URL", "postgresql+asyncpg://app:app@localhost:5432/auth")
+os.environ.setdefault("APP_OAUTH_PRIVATE_KEY", "x")
+os.environ.setdefault("APP_OAUTH_ACTIVE_KID", "k1")
+from app.settings import get_settings
+print(get_settings().issuer_url)
+```
+
+Run: `uv run python _check.py`
+Expected: `http://localhost:5001/`
+
+Delete `_check.py`.
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add src/app/settings.py
+git commit -m "feat(settings): pydantic-settings config with APP_ env prefix"
+```
+
+---
+
+## Phase C — Logging (structlog + loguru sink)
+
+### Task C1: Implement structlog setup + loguru sink
+
+**Files:**
+- Create: `src/app/core/logging/context.py`
+- Create: `src/app/core/logging/loguru_sink.py`
+- Create: `src/app/core/logging/setup.py`
+
+- [ ] **Step 1: Write `context.py` (contextvars)**
+
+```python
+import contextvars
+
+request_id_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "request_id", default=None
+)
+tenant_id_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "tenant_id", default=None
+)
+tenant_slug_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "tenant_slug", default=None
+)
+```
+
+- [ ] **Step 2: Write `loguru_sink.py`**
+
+```python
+import logging
+import sys
+from pathlib import Path
+
+from loguru import logger as loguru_logger
+
+
+def configure_loguru(*, env: str, level: str) -> None:
+    loguru_logger.remove()
+    loguru_logger.add(
+        sys.stdout,
+        level=level,
+        format="{message}",
+        enqueue=False,
+        backtrace=False,
+        diagnose=False,
+    )
+    if env == "dev":
+        Path("logs").mkdir(exist_ok=True)
+        loguru_logger.add(
+            "logs/app.log",
+            level=level,
+            rotation="10 MB",
+            retention=5,
+            format="{message}",
+            enqueue=False,
+        )
+
+
+class LoguruHandler(logging.Handler):
+    """Stdlib logging handler that forwards records to loguru."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            level = loguru_logger.level(record.levelname).name
+        except ValueError:
+            level = record.levelno
+        depth = 6
+        loguru_logger.opt(depth=depth, exception=record.exc_info).log(
+            level, record.getMessage()
+        )
+```
+
+- [ ] **Step 3: Write `setup.py`**
+
+```python
+import logging
+
+import structlog
+
+from app.core.logging.context import request_id_var, tenant_id_var, tenant_slug_var
+from app.core.logging.loguru_sink import LoguruHandler, configure_loguru
+from app.settings import Settings
+
+
+def _bind_contextvars(_, __, event_dict):
+    rid = request_id_var.get()
+    tid = tenant_id_var.get()
+    tsl = tenant_slug_var.get()
+    if rid:
+        event_dict.setdefault("request_id", rid)
+    if tid:
+        event_dict.setdefault("tenant_id", tid)
+    if tsl:
+        event_dict.setdefault("tenant_slug", tsl)
+    return event_dict
+
+
+def configure_logging(settings: Settings) -> None:
+    level = settings.log_level.upper()
+    configure_loguru(env=settings.env, level=level)
+
+    renderer: structlog.types.Processor
+    if settings.log_format == "json":
+        renderer = structlog.processors.JSONRenderer()
+    else:
+        renderer = structlog.dev.ConsoleRenderer(colors=True)
+
+    processors: list[structlog.types.Processor] = [
+        structlog.contextvars.merge_contextvars,
+        _bind_contextvars,
+        structlog.processors.add_log_level,
+        structlog.processors.TimeStamper(fmt="iso", utc=True),
+        structlog.processors.EventRenamer("message"),
+        structlog.processors.StackInfoRenderer(),
+        structlog.processors.format_exc_info,
+        renderer,
+    ]
+
+    structlog.configure(
+        processors=processors,
+        wrapper_class=structlog.make_filtering_bound_logger(
+            logging.getLevelName(level)
+        ),
+        cache_logger_on_first_use=True,
+    )
+
+    root = logging.getLogger()
+    for h in list(root.handlers):
+        root.removeHandler(h)
+    root.addHandler(LoguruHandler())
+    root.setLevel(level)
+
+    # Quiet sqlalchemy engine echo at WARN unless explicitly DEBUG
+    for name in ("uvicorn", "uvicorn.access", "sqlalchemy.engine"):
+        lg = logging.getLogger(name)
+        lg.handlers = []
+        lg.propagate = True
+```
+
+- [ ] **Step 4: Smoke check**
+
+Run:
+```bash
+uv run python -c "
+import os
+os.environ.setdefault('APP_ISSUER_URL','http://localhost:5001/')
+os.environ.setdefault('APP_DATABASE_URL','postgresql+asyncpg://app:app@localhost:5432/auth')
+os.environ.setdefault('APP_OAUTH_PRIVATE_KEY','x')
+os.environ.setdefault('APP_OAUTH_ACTIVE_KID','k1')
+os.environ.setdefault('APP_LOG_FORMAT','console')
+from app.settings import get_settings
+from app.core.logging.setup import configure_logging
+import structlog
+configure_logging(get_settings())
+structlog.get_logger().info('hello', foo='bar')
+"
+```
+Expected: console line with `hello foo=bar`.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/app/core/logging/
+git commit -m "feat(logging): structlog primary with loguru as output sink"
+```
+
+---
+
+## Phase D — DB core
+
+### Task D1: SQLAlchemy engine + session
+
+**Files:**
+- Create: `src/app/core/db/engine.py`
+- Create: `src/app/core/db/session.py`
+
+- [ ] **Step 1: Write `engine.py`**
+
+```python
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+
+from app.settings import Settings
+
+
+def build_engine(settings: Settings) -> AsyncEngine:
+    return create_async_engine(
+        str(settings.database_url),
+        pool_size=settings.db_pool_size,
+        max_overflow=settings.db_max_overflow,
+        pool_pre_ping=True,
+        future=True,
+    )
+```
+
+- [ ] **Step 2: Write `session.py`**
+
+```python
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+
+def build_sessionmaker(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
+    return async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
+
+
+@asynccontextmanager
+async def transactional(sm: async_sessionmaker[AsyncSession]) -> AsyncIterator[AsyncSession]:
+    async with sm() as session:
+        async with session.begin():
+            yield session
+```
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add src/app/core/db/engine.py src/app/core/db/session.py
+git commit -m "feat(db): async engine + sessionmaker + transactional helper"
+```
+
+### Task D2: Declarative base + TenantScoped mixin + tenancy event hook
+
+**Files:**
+- Create: `src/app/core/db/base.py`
+- Create: `src/app/core/db/tenancy_hook.py`
+
+- [ ] **Step 1: Write `base.py`**
+
+```python
+from datetime import datetime
+from uuid import UUID
+
+from sqlalchemy import DateTime, func
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy.orm import DeclarativeBase, Mapped, declared_attr, mapped_column
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class TimestampMixin:
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+
+class TenantScoped:
+    """Mixin marking an entity as tenant-scoped. SQLA event hook auto-filters/sets tenant_id."""
+
+    @declared_attr
+    def tenant_id(cls) -> Mapped[UUID]:  # noqa: N805
+        return mapped_column(PG_UUID(as_uuid=True), nullable=False, index=True)
+```
+
+- [ ] **Step 2: Write `tenancy_hook.py`**
+
+```python
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import event
+from sqlalchemy.orm import ORMExecuteState, Session, with_loader_criteria
+
+from app.core.db.base import TenantScoped
+from app.core.errors.exceptions import MissingTenantContext
+from app.core.tenancy.context import current_tenant_id
+
+
+@event.listens_for(Session, "do_orm_execute")
+def _add_tenant_filter(state: ORMExecuteState) -> None:
+    if not (state.is_select or state.is_update or state.is_delete):
+        return
+    tid = current_tenant_id()
+    for desc in state.all_mappers:
+        if issubclass(desc.class_, TenantScoped):
+            if tid is None:
+                raise MissingTenantContext(
+                    f"Tenant-scoped query on {desc.class_.__name__} without tenant context"
+                )
+            state.statement = state.statement.options(
+                with_loader_criteria(
+                    desc.class_,
+                    lambda cls, t=tid: cls.tenant_id == t,
+                    include_aliases=True,
+                )
+            )
+
+
+@event.listens_for(Session, "before_flush")
+def _set_tenant_on_insert(session: Session, _flush_ctx: Any, _instances: Any) -> None:
+    tid = current_tenant_id()
+    for obj in session.new:
+        if isinstance(obj, TenantScoped) and getattr(obj, "tenant_id", None) is None:
+            if tid is None:
+                raise MissingTenantContext(
+                    f"Inserting {type(obj).__name__} without tenant context"
+                )
+            obj.tenant_id = UUID(str(tid))
+```
+
+- [ ] **Step 3: Write `__init__.py` re-exports**
+
+`src/app/core/db/__init__.py`:
+
+```python
+from app.core.db.base import Base, TenantScoped, TimestampMixin
+from app.core.db.engine import build_engine
+from app.core.db.session import build_sessionmaker, transactional
+
+__all__ = [
+    "Base",
+    "TenantScoped",
+    "TimestampMixin",
+    "build_engine",
+    "build_sessionmaker",
+    "transactional",
+]
+```
+
+- [ ] **Step 4: Commit**
+
+```bash
+git add src/app/core/db/
+git commit -m "feat(db): declarative base, TenantScoped mixin, tenancy filter hook"
+```
+
+---
+
+## Phase E — Tenancy + errors + middleware
+
+### Task E1: Tenant context (contextvar) + errors
+
+**Files:**
+- Create: `src/app/core/tenancy/context.py`
+- Create: `src/app/core/errors/exceptions.py`
+
+- [ ] **Step 1: Write `core/errors/exceptions.py`**
+
+```python
+from dataclasses import dataclass
+
+
+@dataclass
+class AppError(Exception):
+    code: str
+    message: str
+    status_code: int = 500
+
+
+class ValidationError(AppError):
+    def __init__(self, message: str) -> None:
+        super().__init__("validation_error", message, 400)
+
+
+class AuthenticationError(AppError):
+    def __init__(self, message: str = "Not authenticated") -> None:
+        super().__init__("not_authenticated", message, 401)
+
+
+class AuthorizationError(AppError):
+    def __init__(self, message: str = "Forbidden") -> None:
+        super().__init__("forbidden", message, 403)
+
+
+class NotFoundError(AppError):
+    def __init__(self, message: str = "Not found") -> None:
+        super().__init__("not_found", message, 404)
+
+
+class ConflictError(AppError):
+    def __init__(self, message: str) -> None:
+        super().__init__("conflict", message, 409)
+
+
+class RateLimitedError(AppError):
+    def __init__(self, retry_after_seconds: int) -> None:
+        super().__init__("rate_limited", "Rate limit exceeded", 429)
+        self.retry_after = retry_after_seconds
+
+
+class TenantError(AppError):
+    pass
+
+
+class MissingTenantContext(TenantError):
+    def __init__(self, message: str = "x-tenant-id header required") -> None:
+        super().__init__("tenant_required", message, 400)
+
+
+class TenantInactive(TenantError):
+    def __init__(self) -> None:
+        super().__init__("tenant_inactive", "Tenant is inactive", 403)
+
+
+class OAuthError(AppError):
+    """RFC 6749 §5.2 error - serialized as OAuth body, not problem+json."""
+
+
+class InvalidRequest(OAuthError):
+    def __init__(self, description: str = "") -> None:
+        super().__init__("invalid_request", description, 400)
+
+
+class InvalidClient(OAuthError):
+    def __init__(self, description: str = "") -> None:
+        super().__init__("invalid_client", description, 401)
+
+
+class InvalidGrant(OAuthError):
+    def __init__(self, description: str = "") -> None:
+        super().__init__("invalid_grant", description, 400)
+
+
+class UnauthorizedClient(OAuthError):
+    def __init__(self, description: str = "") -> None:
+        super().__init__("unauthorized_client", description, 400)
+
+
+class UnsupportedGrantType(OAuthError):
+    def __init__(self, description: str = "") -> None:
+        super().__init__("unsupported_grant_type", description, 400)
+
+
+class InvalidScope(OAuthError):
+    def __init__(self, description: str = "") -> None:
+        super().__init__("invalid_scope", description, 400)
+```
+
+- [ ] **Step 2: Write `core/tenancy/context.py`**
+
+```python
+import contextvars
+from dataclasses import dataclass
+from uuid import UUID
+
+_tenant_id_var: contextvars.ContextVar[UUID | None] = contextvars.ContextVar(
+    "tenant_id", default=None
+)
+
+
+@dataclass(frozen=True, slots=True)
+class TenantContext:
+    id: UUID
+    slug: str
+
+
+def current_tenant_id() -> UUID | None:
+    return _tenant_id_var.get()
+
+
+def set_tenant_id(tid: UUID | None) -> contextvars.Token[UUID | None]:
+    return _tenant_id_var.set(tid)
+
+
+def reset_tenant_id(token: contextvars.Token[UUID | None]) -> None:
+    _tenant_id_var.reset(token)
+```
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add src/app/core/errors/ src/app/core/tenancy/
+git commit -m "feat(core): error hierarchy + tenant contextvar"
+```
+
+### Task E2: Error handler middleware + RFC 7807 formatter
+
+**Files:**
+- Create: `src/app/core/errors/handlers.py`
+
+- [ ] **Step 1: Write `handlers.py`**
+
+```python
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from pydantic import ValidationError as PydanticValidationError
+import structlog
+
+from app.core.errors.exceptions import AppError, OAuthError, RateLimitedError
+
+log = structlog.get_logger()
+
+
+def _is_oauth_route(request: Request) -> bool:
+    return request.url.path.startswith("/connect/")
+
+
+def _problem(request: Request, exc: AppError) -> JSONResponse:
+    body = {
+        "type": f"urn:auth-server:error:{exc.code}",
+        "title": exc.code.replace("_", " ").title(),
+        "status": exc.status_code,
+        "detail": exc.message,
+        "instance": str(request.url.path),
+    }
+    rid = request.headers.get("x-request-id")
+    if rid:
+        body["request_id"] = rid
+    headers: dict[str, str] = {}
+    if isinstance(exc, RateLimitedError):
+        headers["Retry-After"] = str(exc.retry_after)
+    return JSONResponse(
+        body,
+        status_code=exc.status_code,
+        media_type="application/problem+json",
+        headers=headers,
+    )
+
+
+def _oauth_body(exc: AppError) -> JSONResponse:
+    body: dict[str, str] = {"error": exc.code}
+    if exc.message:
+        body["error_description"] = exc.message
+    return JSONResponse(body, status_code=exc.status_code)
+
+
+def register_error_handlers(app: FastAPI) -> None:
+    @app.exception_handler(AppError)
+    async def app_error_handler(request: Request, exc: AppError) -> JSONResponse:
+        log.warning("app_error", code=exc.code, status=exc.status_code, detail=exc.message)
+        if isinstance(exc, OAuthError) or _is_oauth_route(request):
+            return _oauth_body(exc)
+        return _problem(request, exc)
+
+    @app.exception_handler(PydanticValidationError)
+    async def pydantic_handler(request: Request, exc: PydanticValidationError) -> JSONResponse:
+        log.warning("validation_error", errors=exc.errors())
+        if _is_oauth_route(request):
+            return JSONResponse(
+                {"error": "invalid_request", "error_description": str(exc)},
+                status_code=400,
+            )
+        return JSONResponse(
+            {
+                "type": "urn:auth-server:error:validation",
+                "title": "Validation Error",
+                "status": 422,
+                "detail": exc.errors(),
+                "instance": str(request.url.path),
+            },
+            status_code=422,
+            media_type="application/problem+json",
+        )
+
+    @app.exception_handler(Exception)
+    async def unhandled(request: Request, exc: Exception) -> JSONResponse:
+        log.exception("unhandled_error")
+        return JSONResponse({"error": "server_error"}, status_code=500)
+```
+
+- [ ] **Step 2: Commit**
+
+```bash
+git add src/app/core/errors/handlers.py
+git commit -m "feat(errors): exception handlers with RFC 7807 + OAuth body formatters"
+```
+
+### Task E3: Request ID + access log middleware
+
+**Files:**
+- Create: `src/app/core/middleware/request_id.py`
+- Create: `src/app/core/middleware/access_log.py`
+
+- [ ] **Step 1: Write `request_id.py`**
+
+```python
+from collections.abc import Awaitable, Callable
+
+import structlog
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import Response
+from ulid import ULID
+
+from app.core.logging.context import request_id_var
+
+
+class RequestIDMiddleware(BaseHTTPMiddleware):
+    async def dispatch(
+        self,
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        rid = request.headers.get("x-request-id") or str(ULID())
+        token = request_id_var.set(rid)
+        request.state.request_id = rid
+        structlog.contextvars.bind_contextvars(request_id=rid)
+        try:
+            response = await call_next(request)
+        finally:
+            request_id_var.reset(token)
+            structlog.contextvars.unbind_contextvars("request_id")
+        response.headers["x-request-id"] = rid
+        return response
+```
+
+- [ ] **Step 2: Write `access_log.py`**
+
+```python
+import time
+from collections.abc import Awaitable, Callable
+
+import structlog
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import Response
+
+log = structlog.get_logger("access")
+SKIP = {"/health", "/ready"}
+
+
+class AccessLogMiddleware(BaseHTTPMiddleware):
+    async def dispatch(
+        self,
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        if request.url.path in SKIP:
+            return await call_next(request)
+        t0 = time.perf_counter()
+        status: int | None = None
+        try:
+            response = await call_next(request)
+            status = response.status_code
+            return response
+        finally:
+            duration_ms = (time.perf_counter() - t0) * 1000
+            log.info(
+                "request",
+                method=request.method,
+                path=request.url.path,
+                status=status,
+                duration_ms=round(duration_ms, 2),
+                client_ip=request.client.host if request.client else None,
+            )
+```
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add src/app/core/middleware/
+git commit -m "feat(middleware): request id + access log"
+```
+
+### Task E4: Tenant resolver + middleware
+
+**Files:**
+- Create: `src/app/core/tenancy/resolver.py`
+- Create: `src/app/core/tenancy/middleware.py`
+
+- [ ] **Step 1: Write `resolver.py`**
+
+```python
+import time
+from dataclasses import dataclass
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
+
+from app.core.errors.exceptions import TenantInactive
+from app.core.tenancy.context import TenantContext
+
+_CACHE: dict[str, tuple[float, TenantContext]] = {}
+_TTL = 60.0
+
+
+@dataclass
+class TenantResolver:
+    sessionmaker: async_sessionmaker[AsyncSession]
+
+    async def by_slug(self, slug: str) -> TenantContext | None:
+        now = time.monotonic()
+        cached = _CACHE.get(slug)
+        if cached and cached[0] > now:
+            return cached[1]
+        from app.features.tenants.infrastructure.models import TenantModel
+
+        async with self.sessionmaker() as s:
+            res = await s.execute(select(TenantModel).where(TenantModel.slug == slug))
+            row = res.scalar_one_or_none()
+        if row is None:
+            return None
+        if not row.is_active:
+            raise TenantInactive()
+        ctx = TenantContext(id=row.id, slug=row.slug)
+        _CACHE[slug] = (now + _TTL, ctx)
+        return ctx
+
+    async def by_id(self, tenant_id: UUID) -> TenantContext | None:
+        from app.features.tenants.infrastructure.models import TenantModel
+
+        async with self.sessionmaker() as s:
+            row = await s.get(TenantModel, tenant_id)
+        if row is None:
+            return None
+        if not row.is_active:
+            raise TenantInactive()
+        return TenantContext(id=row.id, slug=row.slug)
+
+
+def clear_cache() -> None:
+    _CACHE.clear()
+```
+
+- [ ] **Step 2: Write `middleware.py`**
+
+```python
+from collections.abc import Awaitable, Callable
+from uuid import UUID
+
+import structlog
+from authlib.jose import jwt
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import Response
+
+from app.core.logging.context import tenant_id_var, tenant_slug_var
+from app.core.tenancy.context import TenantContext, set_tenant_id, reset_tenant_id
+from app.core.tenancy.resolver import TenantResolver
+
+EXEMPT_PATHS = {
+    "/health",
+    "/ready",
+    "/.well-known/openid-configuration",
+    "/.well-known/jwks",
+    "/connect/token",
+}
+
+
+class TenantMiddleware(BaseHTTPMiddleware):
+    def __init__(self, app, resolver: TenantResolver) -> None:
+        super().__init__(app)
+        self._resolver = resolver
+        self._log = structlog.get_logger()
+
+    async def dispatch(
+        self,
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        ctx = await self._resolve(request)
+        token_ctx = set_tenant_id(ctx.id if ctx else None)
+        rid_token = tenant_id_var.set(str(ctx.id) if ctx else None)
+        slug_token = tenant_slug_var.set(ctx.slug if ctx else None)
+        request.state.tenant = ctx
+        try:
+            return await call_next(request)
+        finally:
+            reset_tenant_id(token_ctx)
+            tenant_id_var.reset(rid_token)
+            tenant_slug_var.reset(slug_token)
+
+    async def _resolve(self, request: Request) -> TenantContext | None:
+        slug = request.headers.get("x-tenant-id")
+        if slug:
+            return await self._resolver.by_slug(slug)
+        # Fallback: JWT tenant_id claim (unverified — just used to look up tenant;
+        # signature is enforced later by require_access_token).
+        authz = request.headers.get("authorization", "")
+        if authz.lower().startswith("bearer "):
+            token = authz[7:]
+            try:
+                claims = jwt.decode(
+                    token, key=b"", claims_options={"alg": {"values": ["RS256"]}}
+                )
+            except Exception:
+                return None
+            tid = claims.get("tenant_id")
+            if tid:
+                try:
+                    return await self._resolver.by_id(UUID(tid))
+                except ValueError:
+                    return None
+        return None
+```
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add src/app/core/tenancy/
+git commit -m "feat(tenancy): resolver with LRU + middleware with JWT fallback"
+```
+
+---
+
+## Phase F — Security primitives
+
+### Task F1: Argon2id password hashing
+
+**Files:**
+- Create: `src/app/core/security/password.py`
+
+- [ ] **Step 1: Write `password.py`**
+
+```python
+from passlib.hash import argon2
+
+_hasher = argon2.using(rounds=3, memory_cost=65536, parallelism=4)
+
+
+def hash_password(plain: str) -> str:
+    return _hasher.hash(plain)
+
+
+def verify_password(plain: str, hashed: str) -> bool:
+    try:
+        return _hasher.verify(plain, hashed)
+    except Exception:
+        return False
+```
+
+- [ ] **Step 2: Commit**
+
+```bash
+git add src/app/core/security/password.py
+git commit -m "feat(security): argon2id password hashing"
+```
+
+### Task F2: JWT signing + verification
+
+**Files:**
+- Create: `src/app/core/security/jwt.py`
+- Create: `src/app/core/security/keys.py`
+
+- [ ] **Step 1: Write `keys.py`**
+
+```python
+from dataclasses import dataclass
+from typing import Any
+
+from authlib.jose import JsonWebKey, RSAKey
+from cryptography.hazmat.primitives import serialization
+
+from app.settings import Settings
+
+
+@dataclass(frozen=True)
+class SigningKey:
+    kid: str
+    private_pem: bytes
+    public_jwk: dict[str, Any]
+
+
+def load_signing_key(settings: Settings) -> SigningKey:
+    pem = settings.oauth_private_key.get_secret_value().encode("utf-8")
+    # Tolerate "\n"-escaped single-line PEM stored in env.
+    if b"\\n" in pem and b"-----BEGIN" in pem:
+        pem = pem.replace(b"\\n", b"\n")
+    private = serialization.load_pem_private_key(pem, password=None)
+    rsa_key: RSAKey = JsonWebKey.import_key(pem, {"alg": "RS256"})  # type: ignore[assignment]
+    jwk = rsa_key.as_dict(is_private=False)
+    jwk["kid"] = settings.oauth_active_kid
+    jwk["use"] = "sig"
+    jwk["alg"] = "RS256"
+    return SigningKey(kid=settings.oauth_active_kid, private_pem=pem, public_jwk=jwk)
+```
+
+- [ ] **Step 2: Write `jwt.py`**
+
+```python
+import time
+from typing import Any
+from uuid import uuid4
+
+from authlib.jose import jwt
+
+from app.core.security.keys import SigningKey
+
+
+def encode_access_token(
+    *,
+    key: SigningKey,
+    issuer: str,
+    subject: str,
+    audience: str,
+    tenant_id: str,
+    client_id: str,
+    scopes: list[str],
+    ttl_seconds: int,
+) -> str:
+    now = int(time.time())
+    header = {"alg": "RS256", "kid": key.kid, "typ": "JWT"}
+    payload: dict[str, Any] = {
+        "iss": issuer,
+        "sub": subject,
+        "aud": audience,
+        "exp": now + ttl_seconds,
+        "iat": now,
+        "nbf": now,
+        "jti": str(uuid4()),
+        "tenant_id": tenant_id,
+        "scope": " ".join(scopes),
+        "client_id": client_id,
+        "token_use": "access",
+    }
+    token = jwt.encode(header, payload, key.private_pem)
+    return token.decode() if isinstance(token, bytes) else token
+
+
+def decode_access_token(token: str, public_jwk: dict[str, Any]) -> dict[str, Any]:
+    claims = jwt.decode(token, key=public_jwk)
+    claims.validate()  # type: ignore[attr-defined]
+    return dict(claims)
+```
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add src/app/core/security/keys.py src/app/core/security/jwt.py
+git commit -m "feat(security): RS256 JWT encode/decode + signing key loader"
+```
+
+---
+
+## Phase G — Feature tables (models)
+
+### Task G1: Tenants model
+
+**Files:**
+- Create: `src/app/features/tenants/infrastructure/models.py`
+
+- [ ] **Step 1: Write `models.py`**
+
+```python
+from uuid import UUID, uuid4
+
+from sqlalchemy import Boolean, String
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.core.db.base import Base, TimestampMixin
+
+
+class TenantModel(Base, TimestampMixin):
+    __tablename__ = "tenants"
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    slug: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+```
+
+- [ ] **Step 2: Commit**
+
+```bash
+git add src/app/features/tenants/infrastructure/models.py
+git commit -m "feat(tenants): TenantModel"
+```
+
+### Task G2: Signing keys + scopes models
+
+**Files:**
+- Create: `src/app/features/auth/infrastructure/models.py`
+- Create: `src/app/features/scopes/infrastructure/models.py`
+
+- [ ] **Step 1: Write `auth/infrastructure/models.py`**
+
+```python
+from datetime import datetime
+from uuid import UUID, uuid4
+
+from sqlalchemy import ARRAY, Boolean, DateTime, ForeignKey, Index, String, Text
+from sqlalchemy.dialects.postgresql import JSONB, UUID as PG_UUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.core.db.base import Base, TenantScoped, TimestampMixin
+
+
+class SigningKeyModel(Base, TimestampMixin):
+    __tablename__ = "signing_keys"
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    kid: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    algorithm: Mapped[str] = mapped_column(String(16), nullable=False, default="RS256")
+    public_jwk: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    retired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class RefreshTokenModel(Base, TenantScoped, TimestampMixin):
+    __tablename__ = "refresh_tokens"
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    user_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=True
+    )
+    client_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("oauth_clients.id", ondelete="CASCADE"), nullable=False
+    )
+    token_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    scopes: Mapped[list[str]] = mapped_column(ARRAY(Text), nullable=False)
+    parent_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("refresh_tokens.id", ondelete="SET NULL")
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        Index(
+            "ix_refresh_tokens_tenant_token_hash",
+            "tenant_id",
+            "token_hash",
+            unique=True,
+        ),
+        Index(
+            "ix_refresh_tokens_alive_expires_at",
+            "expires_at",
+            postgresql_where="revoked_at IS NULL",
+        ),
+    )
+```
+
+- [ ] **Step 2: Write `scopes/infrastructure/models.py`**
+
+```python
+from uuid import UUID, uuid4
+
+from sqlalchemy import Index, Text
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.core.db.base import Base, TenantScoped, TimestampMixin
+
+
+class ScopeModel(Base, TenantScoped, TimestampMixin):
+    __tablename__ = "scopes"
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    description: Mapped[str | None] = mapped_column(Text)
+
+    __table_args__ = (Index("uq_scopes_tenant_name", "tenant_id", "name", unique=True),)
+```
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add src/app/features/auth/infrastructure/models.py src/app/features/scopes/infrastructure/models.py
+git commit -m "feat(auth,scopes): signing_keys, refresh_tokens, scopes models"
+```
+
+### Task G3: Users + OAuth clients models
+
+**Files:**
+- Create: `src/app/features/users/infrastructure/models.py`
+- Create: `src/app/features/clients/infrastructure/models.py`
+
+- [ ] **Step 1: Write `users/infrastructure/models.py`**
+
+```python
+from uuid import UUID, uuid4
+
+from sqlalchemy import Boolean, Index, Text
+from sqlalchemy.dialects.postgresql import JSONB, UUID as PG_UUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.core.db.base import Base, TenantScoped, TimestampMixin
+
+
+class UserModel(Base, TenantScoped, TimestampMixin):
+    __tablename__ = "users"
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    email: Mapped[str] = mapped_column(Text, nullable=False)  # CITEXT installed via migration
+    password_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    meta: Mapped[dict] = mapped_column("metadata", JSONB, nullable=False, default=dict)
+
+    __table_args__ = (Index("uq_users_tenant_email", "tenant_id", "email", unique=True),)
+```
+
+- [ ] **Step 2: Write `clients/infrastructure/models.py`**
+
+```python
+from uuid import UUID, uuid4
+
+from sqlalchemy import ARRAY, Boolean, Index, Text
+from sqlalchemy.dialects.postgresql import JSONB, UUID as PG_UUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.core.db.base import Base, TenantScoped, TimestampMixin
+
+
+class OAuthClientModel(Base, TenantScoped, TimestampMixin):
+    __tablename__ = "oauth_clients"
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    client_id: Mapped[str] = mapped_column(Text, nullable=False)
+    client_secret_hash: Mapped[str | None] = mapped_column(Text)
+    client_name: Mapped[str] = mapped_column(Text, nullable=False)
+    grant_types: Mapped[list[str]] = mapped_column(ARRAY(Text), nullable=False)
+    allowed_scopes: Mapped[list[str]] = mapped_column(ARRAY(Text), nullable=False)
+    token_endpoint_auth_method: Mapped[str] = mapped_column(Text, nullable=False)
+    jwks: Mapped[dict | None] = mapped_column(JSONB)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+    __table_args__ = (
+        Index("uq_oauth_clients_tenant_client_id", "tenant_id", "client_id", unique=True),
+    )
+```
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add src/app/features/users/infrastructure/models.py src/app/features/clients/infrastructure/models.py
+git commit -m "feat(users,clients): user + oauth_client models"
+```
+
+### Task G4: SSO tickets + rate limit buckets models
+
+**Files:**
+- Create: `src/app/features/sso/infrastructure/models.py`
+- Create: `src/app/core/ratelimit/models.py`
+
+- [ ] **Step 1: Write `sso/infrastructure/models.py`**
+
+```python
+from datetime import datetime
+from uuid import UUID, uuid4
+
+from sqlalchemy import DateTime, ForeignKey, Index, Text
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.core.db.base import Base, TenantScoped, TimestampMixin
+
+
+class SsoTicketModel(Base, TenantScoped, TimestampMixin):
+    __tablename__ = "sso_tickets"
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    ticket: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    issuing_client_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("oauth_clients.id", ondelete="CASCADE"), nullable=False
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        Index(
+            "ix_sso_tickets_unconsumed_expires_at",
+            "expires_at",
+            postgresql_where="consumed_at IS NULL",
+        ),
+    )
+```
+
+- [ ] **Step 2: Write `core/ratelimit/models.py`**
+
+```python
+from datetime import datetime
+from uuid import UUID, uuid4
+
+from sqlalchemy import DateTime, Float, Integer, Text
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.core.db.base import Base
+
+
+class RateLimitBucketModel(Base):
+    __tablename__ = "rate_limit_buckets"
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    bucket_key: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
+    tokens: Mapped[float] = mapped_column(Float, nullable=False)
+    last_refill: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    capacity: Mapped[int] = mapped_column(Integer, nullable=False)
+    refill_per_sec: Mapped[float] = mapped_column(Float, nullable=False)
+```
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add src/app/features/sso/infrastructure/models.py src/app/core/ratelimit/models.py
+git commit -m "feat(sso,ratelimit): ticket + bucket models"
+```
+
+### Task G5: Models barrel import
+
+**Files:**
+- Create: `src/app/core/db/all_models.py`
+
+- [ ] **Step 1: Write `all_models.py`**
+
+```python
+"""Single import that brings every ORM model into Base.metadata.
+
+Used by alembic env.py and by lifespan for create_all in dev shortcuts.
+Do NOT import from here in app code; import the specific model module instead.
+"""
+from app.core.ratelimit.models import RateLimitBucketModel  # noqa: F401
+from app.features.auth.infrastructure.models import (  # noqa: F401
+    RefreshTokenModel,
+    SigningKeyModel,
+)
+from app.features.clients.infrastructure.models import OAuthClientModel  # noqa: F401
+from app.features.scopes.infrastructure.models import ScopeModel  # noqa: F401
+from app.features.sso.infrastructure.models import SsoTicketModel  # noqa: F401
+from app.features.tenants.infrastructure.models import TenantModel  # noqa: F401
+from app.features.users.infrastructure.models import UserModel  # noqa: F401
+```
+
+- [ ] **Step 2: Commit**
+
+```bash
+git add src/app/core/db/all_models.py
+git commit -m "feat(db): all_models barrel for metadata aggregation"
+```
+
+---
+
+## Phase H — Alembic
+
+### Task H1: Alembic init + async env
+
+**Files:**
+- Create: `alembic.ini`
+- Create: `migrations/env.py`
+- Create: `migrations/script.py.mako`
+- Create: `migrations/versions/` (dir)
+
+- [ ] **Step 1: Write `alembic.ini`**
+
+```ini
+[alembic]
+script_location = migrations
+prepend_sys_path = src
+file_template = %%(year)d%%(month).2d%%(day).2d_%%(hour).2d%%(minute).2d_%%(slug)s
+
+[loggers]
+keys = root,sqlalchemy,alembic
+
+[handlers]
+keys = console
+
+[formatters]
+keys = generic
+
+[logger_root]
+level = WARN
+handlers = console
+qualname =
+
+[logger_sqlalchemy]
+level = WARN
+handlers =
+qualname = sqlalchemy.engine
+
+[logger_alembic]
+level = INFO
+handlers =
+qualname = alembic
+
+[handler_console]
+class = StreamHandler
+args = (sys.stderr,)
+level = NOTSET
+formatter = generic
+
+[formatter_generic]
+format = %(levelname)-5.5s [%(name)s] %(message)s
+```
+
+- [ ] **Step 2: Write `migrations/script.py.mako`**
+
+```mako
+"""${message}
+
+Revision ID: ${up_revision}
+Revises: ${down_revision | comma,n}
+Create Date: ${create_date}
+
+"""
+from alembic import op
+import sqlalchemy as sa
+${imports if imports else ""}
+
+revision = ${repr(up_revision)}
+down_revision = ${repr(down_revision)}
+branch_labels = ${repr(branch_labels)}
+depends_on = ${repr(depends_on)}
+
+
+def upgrade() -> None:
+    ${upgrades if upgrades else "pass"}
+
+
+def downgrade() -> None:
+    ${downgrades if downgrades else "pass"}
+```
+
+- [ ] **Step 3: Write `migrations/env.py`**
+
+```python
+import asyncio
+from logging.config import fileConfig
+
+from alembic import context
+from sqlalchemy import pool
+from sqlalchemy.engine import Connection
+from sqlalchemy.ext.asyncio import async_engine_from_config
+
+from app.core.db.base import Base
+from app.core.db import all_models  # noqa: F401  ensure every model is loaded
+from app.settings import get_settings
+
+config = context.config
+if config.config_file_name is not None:
+    fileConfig(config.config_file_name)
+
+settings = get_settings()
+config.set_main_option("sqlalchemy.url", str(settings.database_url))
+
+target_metadata = Base.metadata
+
+
+def do_run_migrations(connection: Connection) -> None:
+    context.configure(connection=connection, target_metadata=target_metadata)
+    with context.begin_transaction():
+        context.run_migrations()
+
+
+async def run_async_migrations() -> None:
+    cfg = config.get_section(config.config_ini_section, {})
+    cfg["sqlalchemy.url"] = str(settings.database_url)
+    connectable = async_engine_from_config(cfg, prefix="sqlalchemy.", poolclass=pool.NullPool)
+    async with connectable.connect() as conn:
+        await conn.run_sync(do_run_migrations)
+    await connectable.dispose()
+
+
+def run_migrations_offline() -> None:
+    context.configure(
+        url=str(settings.database_url),
+        target_metadata=target_metadata,
+        literal_binds=True,
+    )
+    with context.begin_transaction():
+        context.run_migrations()
+
+
+if context.is_offline_mode():
+    run_migrations_offline()
+else:
+    asyncio.run(run_async_migrations())
+```
+
+- [ ] **Step 4: Commit**
+
+```bash
+git add alembic.ini migrations/
+git commit -m "feat(migrations): alembic async env wired to Base.metadata"
+```
+
+### Task H2: 0001_initial migration
+
+**Files:**
+- Create: `migrations/versions/0001_initial.py`
+
+- [ ] **Step 1: Write `migrations/versions/0001_initial.py`**
+
+```python
+"""initial schema
+
+Revision ID: 0001
+Revises:
+Create Date: 2026-05-11
+"""
+from alembic import op
+import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql
+
+revision = "0001"
+down_revision = None
+branch_labels = None
+depends_on = None
+
+
+def upgrade() -> None:
+    op.execute('CREATE EXTENSION IF NOT EXISTS citext')
+
+    op.create_table(
+        "tenants",
+        sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+        sa.Column("slug", sa.String(64), nullable=False, unique=True),
+        sa.Column("name", sa.String(255), nullable=False),
+        sa.Column("is_active", sa.Boolean, nullable=False, server_default=sa.true()),
+        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+    )
+    op.create_index("ix_tenants_slug", "tenants", ["slug"], unique=True)
+
+    op.create_table(
+        "signing_keys",
+        sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+        sa.Column("kid", sa.String(128), nullable=False, unique=True),
+        sa.Column("algorithm", sa.String(16), nullable=False, server_default="RS256"),
+        sa.Column("public_jwk", postgresql.JSONB, nullable=False),
+        sa.Column("is_active", sa.Boolean, nullable=False, server_default=sa.true()),
+        sa.Column("retired_at", sa.DateTime(timezone=True)),
+        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+    )
+
+    op.create_table(
+        "scopes",
+        sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+        sa.Column("tenant_id", postgresql.UUID(as_uuid=True), sa.ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False),
+        sa.Column("name", sa.Text, nullable=False),
+        sa.Column("description", sa.Text),
+        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+    )
+    op.create_index("uq_scopes_tenant_name", "scopes", ["tenant_id", "name"], unique=True)
+
+    op.create_table(
+        "users",
+        sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+        sa.Column("tenant_id", postgresql.UUID(as_uuid=True), sa.ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False),
+        sa.Column("email", postgresql.CITEXT(), nullable=False),
+        sa.Column("password_hash", sa.Text, nullable=False),
+        sa.Column("is_active", sa.Boolean, nullable=False, server_default=sa.true()),
+        sa.Column("metadata", postgresql.JSONB, nullable=False, server_default=sa.text("'{}'::jsonb")),
+        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+    )
+    op.create_index("uq_users_tenant_email", "users", ["tenant_id", "email"], unique=True)
+
+    op.create_table(
+        "oauth_clients",
+        sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+        sa.Column("tenant_id", postgresql.UUID(as_uuid=True), sa.ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False),
+        sa.Column("client_id", sa.Text, nullable=False),
+        sa.Column("client_secret_hash", sa.Text),
+        sa.Column("client_name", sa.Text, nullable=False),
+        sa.Column("grant_types", postgresql.ARRAY(sa.Text), nullable=False),
+        sa.Column("allowed_scopes", postgresql.ARRAY(sa.Text), nullable=False),
+        sa.Column("token_endpoint_auth_method", sa.Text, nullable=False),
+        sa.Column("jwks", postgresql.JSONB),
+        sa.Column("is_active", sa.Boolean, nullable=False, server_default=sa.true()),
+        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+    )
+    op.create_index("uq_oauth_clients_tenant_client_id", "oauth_clients", ["tenant_id", "client_id"], unique=True)
+
+    op.create_table(
+        "refresh_tokens",
+        sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+        sa.Column("tenant_id", postgresql.UUID(as_uuid=True), sa.ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False),
+        sa.Column("user_id", postgresql.UUID(as_uuid=True), sa.ForeignKey("users.id", ondelete="CASCADE")),
+        sa.Column("client_id", postgresql.UUID(as_uuid=True), sa.ForeignKey("oauth_clients.id", ondelete="CASCADE"), nullable=False),
+        sa.Column("token_hash", sa.Text, nullable=False),
+        sa.Column("scopes", postgresql.ARRAY(sa.Text), nullable=False),
+        sa.Column("parent_id", postgresql.UUID(as_uuid=True), sa.ForeignKey("refresh_tokens.id", ondelete="SET NULL")),
+        sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("revoked_at", sa.DateTime(timezone=True)),
+        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+    )
+    op.create_index("ix_refresh_tokens_tenant_token_hash", "refresh_tokens", ["tenant_id", "token_hash"], unique=True)
+    op.create_index(
+        "ix_refresh_tokens_alive_expires_at",
+        "refresh_tokens",
+        ["expires_at"],
+        postgresql_where=sa.text("revoked_at IS NULL"),
+    )
+
+    op.create_table(
+        "sso_tickets",
+        sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+        sa.Column("tenant_id", postgresql.UUID(as_uuid=True), sa.ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False),
+        sa.Column("ticket", sa.Text, nullable=False, unique=True),
+        sa.Column("user_id", postgresql.UUID(as_uuid=True), sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+        sa.Column("issuing_client_id", postgresql.UUID(as_uuid=True), sa.ForeignKey("oauth_clients.id", ondelete="CASCADE"), nullable=False),
+        sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("consumed_at", sa.DateTime(timezone=True)),
+        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+    )
+    op.create_index(
+        "ix_sso_tickets_unconsumed_expires_at",
+        "sso_tickets",
+        ["expires_at"],
+        postgresql_where=sa.text("consumed_at IS NULL"),
+    )
+
+    op.create_table(
+        "rate_limit_buckets",
+        sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
+        sa.Column("bucket_key", sa.Text, nullable=False, unique=True),
+        sa.Column("tokens", sa.Float, nullable=False),
+        sa.Column("last_refill", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("capacity", sa.Integer, nullable=False),
+        sa.Column("refill_per_sec", sa.Float, nullable=False),
+    )
+
+
+def downgrade() -> None:
+    op.drop_table("rate_limit_buckets")
+    op.drop_index("ix_sso_tickets_unconsumed_expires_at", table_name="sso_tickets")
+    op.drop_table("sso_tickets")
+    op.drop_index("ix_refresh_tokens_alive_expires_at", table_name="refresh_tokens")
+    op.drop_index("ix_refresh_tokens_tenant_token_hash", table_name="refresh_tokens")
+    op.drop_table("refresh_tokens")
+    op.drop_index("uq_oauth_clients_tenant_client_id", table_name="oauth_clients")
+    op.drop_table("oauth_clients")
+    op.drop_index("uq_users_tenant_email", table_name="users")
+    op.drop_table("users")
+    op.drop_index("uq_scopes_tenant_name", table_name="scopes")
+    op.drop_table("scopes")
+    op.drop_table("signing_keys")
+    op.drop_index("ix_tenants_slug", table_name="tenants")
+    op.drop_table("tenants")
+```
+
+- [ ] **Step 2: Commit**
+
+```bash
+git add migrations/versions/0001_initial.py
+git commit -m "feat(migrations): 0001 initial schema"
+```
+
+---
+
+## Phase I — Repositories + client auth
+
+### Task I1: Tenants, users, clients repositories
+
+**Files:**
+- Create: `src/app/features/tenants/infrastructure/repository.py`
+- Create: `src/app/features/users/infrastructure/repository.py`
+- Create: `src/app/features/clients/infrastructure/repository.py`
+
+- [ ] **Step 1: Write `tenants/infrastructure/repository.py`**
+
+```python
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.features.tenants.infrastructure.models import TenantModel
+
+
+class TenantRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._s = session
+
+    async def get_by_slug(self, slug: str) -> TenantModel | None:
+        res = await self._s.execute(select(TenantModel).where(TenantModel.slug == slug))
+        return res.scalar_one_or_none()
+
+    async def get_by_id(self, tenant_id: UUID) -> TenantModel | None:
+        return await self._s.get(TenantModel, tenant_id)
+```
+
+- [ ] **Step 2: Write `users/infrastructure/repository.py`**
+
+```python
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.features.users.infrastructure.models import UserModel
+
+
+class UserRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._s = session
+
+    async def get_by_email(self, email: str) -> UserModel | None:
+        res = await self._s.execute(select(UserModel).where(UserModel.email == email))
+        return res.scalar_one_or_none()
+```
+
+- [ ] **Step 3: Write `clients/infrastructure/repository.py`**
+
+```python
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.features.clients.infrastructure.models import OAuthClientModel
+
+
+class OAuthClientRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._s = session
+
+    async def get_by_client_id(self, client_id: str) -> OAuthClientModel | None:
+        res = await self._s.execute(
+            select(OAuthClientModel).where(OAuthClientModel.client_id == client_id)
+        )
+        return res.scalar_one_or_none()
+```
+
+- [ ] **Step 4: Commit**
+
+```bash
+git add src/app/features/tenants/infrastructure/repository.py \
+        src/app/features/users/infrastructure/repository.py \
+        src/app/features/clients/infrastructure/repository.py
+git commit -m "feat(features): tenant/user/client repositories"
+```
+
+### Task I2: Client authentication helper
+
+**Files:**
+- Create: `src/app/core/security/client_auth.py`
+
+- [ ] **Step 1: Write `client_auth.py`**
+
+```python
+import base64
+from dataclasses import dataclass
+
+from authlib.jose import jwt
+from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.requests import Request
+
+from app.core.errors.exceptions import InvalidClient
+from app.core.security.password import verify_password
+from app.features.clients.infrastructure.models import OAuthClientModel
+from app.features.clients.infrastructure.repository import OAuthClientRepository
+
+
+@dataclass
+class AuthenticatedClient:
+    model: OAuthClientModel
+
+
+def _decode_basic(header: str) -> tuple[str, str] | None:
+    if not header.lower().startswith("basic "):
+        return None
+    try:
+        raw = base64.b64decode(header[6:]).decode()
+        cid, _, secret = raw.partition(":")
+        return cid, secret
+    except Exception:
+        return None
+
+
+async def authenticate_client(
+    request: Request, form: dict[str, str], session: AsyncSession
+) -> AuthenticatedClient:
+    repo = OAuthClientRepository(session)
+    client_id = form.get("client_id")
+    secret = form.get("client_secret")
+    assertion = form.get("client_assertion")
+
+    if not client_id:
+        basic = _decode_basic(request.headers.get("authorization", ""))
+        if basic:
+            client_id, secret = basic
+
+    if not client_id:
+        raise InvalidClient("client_id required")
+
+    client = await repo.get_by_client_id(client_id)
+    if client is None or not client.is_active:
+        raise InvalidClient("Unknown or inactive client")
+
+    method = client.token_endpoint_auth_method
+    if method in ("client_secret_post", "client_secret_basic"):
+        if not secret or not client.client_secret_hash or not verify_password(
+            secret, client.client_secret_hash
+        ):
+            raise InvalidClient("Invalid client secret")
+    elif method == "private_key_jwt":
+        if not assertion or not client.jwks:
+            raise InvalidClient("client_assertion required")
+        try:
+            jwt.decode(assertion, key=client.jwks).validate()  # type: ignore[union-attr]
+        except Exception as exc:
+            raise InvalidClient(f"Invalid client_assertion: {exc}") from exc
+    else:
+        raise InvalidClient(f"Unsupported auth method: {method}")
+
+    return AuthenticatedClient(model=client)
+```
+
+- [ ] **Step 2: Commit**
+
+```bash
+git add src/app/core/security/client_auth.py
+git commit -m "feat(security): client auth (basic, post, private_key_jwt)"
+```
+
+---
+
+## Phase J — Rate limiting
+
+### Task J1: PG token-bucket implementation
+
+**Files:**
+- Create: `src/app/core/ratelimit/bucket.py`
+- Create: `src/app/core/ratelimit/dependency.py`
+
+- [ ] **Step 1: Write `bucket.py`**
+
+```python
+from dataclasses import dataclass
+from math import ceil
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
+
+from app.core.errors.exceptions import RateLimitedError
+
+
+@dataclass
+class BucketPolicy:
+    capacity: int
+    refill_per_sec: float
+
+
+_SQL = text("""
+INSERT INTO rate_limit_buckets (id, bucket_key, tokens, last_refill, capacity, refill_per_sec)
+VALUES (gen_random_uuid(), :k, :cap - 1, now(), :cap, :rps)
+ON CONFLICT (bucket_key) DO UPDATE
+   SET tokens = LEAST(
+                  EXCLUDED.capacity::double precision,
+                  rate_limit_buckets.tokens
+                  + EXTRACT(EPOCH FROM (now() - rate_limit_buckets.last_refill)) * rate_limit_buckets.refill_per_sec
+                ) - 1,
+       last_refill = now(),
+       capacity = EXCLUDED.capacity,
+       refill_per_sec = EXCLUDED.refill_per_sec
+   WHERE rate_limit_buckets.tokens
+         + EXTRACT(EPOCH FROM (now() - rate_limit_buckets.last_refill)) * rate_limit_buckets.refill_per_sec >= 1
+RETURNING tokens, capacity, refill_per_sec
+""")
+
+
+class TokenBucketLimiter:
+    def __init__(self, sm: async_sessionmaker[AsyncSession]) -> None:
+        self._sm = sm
+
+    async def take(self, key: str, policy: BucketPolicy) -> None:
+        async with self._sm() as s, s.begin():
+            res = await s.execute(
+                _SQL,
+                {"k": key, "cap": policy.capacity, "rps": policy.refill_per_sec},
+            )
+            row = res.first()
+        if row is None:
+            raise RateLimitedError(retry_after_seconds=ceil(1 / max(policy.refill_per_sec, 0.0001)))
+```
+
+- [ ] **Step 2: Write `dependency.py`**
+
+```python
+from fastapi import Depends, Request
+
+from app.core.ratelimit.bucket import BucketPolicy, TokenBucketLimiter
+from app.settings import Settings, get_settings
+
+
+def _client_ip(request: Request) -> str:
+    if request.client:
+        return request.client.host
+    return "unknown"
+
+
+def _tenant_part(request: Request) -> str:
+    tenant = getattr(request.state, "tenant", None)
+    return str(tenant.id) if tenant else "none"
+
+
+def token_endpoint_rl(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+):
+    async def _enforce() -> None:
+        limiter: TokenBucketLimiter = request.app.state.rate_limiter
+        key = f"token:t={_tenant_part(request)}:ip={_client_ip(request)}"
+        await limiter.take(
+            key,
+            BucketPolicy(settings.rl_token_capacity, settings.rl_token_refill_per_sec),
+        )
+
+    return _enforce
+
+
+def general_rl(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+):
+    async def _enforce() -> None:
+        limiter: TokenBucketLimiter = request.app.state.rate_limiter
+        key = f"general:t={_tenant_part(request)}:ip={_client_ip(request)}"
+        await limiter.take(
+            key,
+            BucketPolicy(settings.rl_general_capacity, settings.rl_general_refill_per_sec),
+        )
+
+    return _enforce
+
+
+async def enforce_token_rl(
+    enforce=Depends(token_endpoint_rl),
+) -> None:
+    await enforce()
+
+
+async def enforce_general_rl(
+    enforce=Depends(general_rl),
+) -> None:
+    await enforce()
+```
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add src/app/core/ratelimit/
+git commit -m "feat(ratelimit): postgres token-bucket + fastapi dependencies"
+```
+
+---
+
+## Phase K — Mediator (CQRS)
+
+### Task K1: Command/Query base + registry + pipeline
+
+**Files:**
+- Create: `src/app/core/mediator/base.py`
+- Create: `src/app/core/mediator/registry.py`
+- Create: `src/app/core/mediator/pipeline.py`
+
+- [ ] **Step 1: Write `base.py`**
+
+```python
+from typing import Generic, Protocol, TypeVar
+
+TResult = TypeVar("TResult")
+
+
+class Message(Generic[TResult]):
+    pass
+
+
+class Command(Message[TResult], Generic[TResult]):
+    pass
+
+
+class Query(Message[TResult], Generic[TResult]):
+    pass
+
+
+class Handler(Protocol[TResult]):
+    async def __call__(self, msg: Message[TResult]) -> TResult: ...
+```
+
+- [ ] **Step 2: Write `registry.py`**
+
+```python
+from typing import Any
+
+from app.core.mediator.base import Handler, Message
+
+
+class HandlerRegistry:
+    def __init__(self) -> None:
+        self._handlers: dict[type, Handler[Any]] = {}
+
+    def register(self, msg_type: type, handler: Handler[Any]) -> None:
+        if msg_type in self._handlers:
+            raise RuntimeError(f"Handler already registered for {msg_type}")
+        self._handlers[msg_type] = handler
+
+    def get(self, msg: Message[Any]) -> Handler[Any]:
+        h = self._handlers.get(type(msg))
+        if h is None:
+            raise RuntimeError(f"No handler for {type(msg).__name__}")
+        return h
+```
+
+- [ ] **Step 3: Write `pipeline.py`**
+
+```python
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+import structlog
+
+from app.core.mediator.base import Message
+from app.core.mediator.registry import HandlerRegistry
+
+log = structlog.get_logger("mediator")
+
+
+class Mediator:
+    def __init__(self, registry: HandlerRegistry) -> None:
+        self._registry = registry
+
+    async def send(self, msg: Message[Any]) -> Any:
+        handler = self._registry.get(msg)
+        name = type(msg).__name__
+        log.debug("dispatch", message=name)
+        return await handler(msg)
+
+
+__all__ = ["Mediator", "HandlerRegistry"]
+```
+
+- [ ] **Step 4: Commit**
+
+```bash
+git add src/app/core/mediator/
+git commit -m "feat(mediator): light in-process bus with logging dispatch"
+```
+
+---
+
+## Phase L — Auth feature: domain + grants + endpoints
+
+### Task L1: Auth domain value objects
+
+**Files:**
+- Create: `src/app/features/auth/domain/tokens.py`
+
+- [ ] **Step 1: Write `tokens.py`**
+
+```python
+import hashlib
+import secrets
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True, slots=True)
+class IssuedTokens:
+    access_token: str
+    expires_in: int
+    refresh_token: str | None
+    refresh_expires_in: int | None
+    scope: str
+
+
+def generate_refresh_token() -> str:
+    return secrets.token_urlsafe(32)
+
+
+def hash_refresh_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def generate_ticket() -> str:
+    return secrets.token_hex(32)
+```
+
+- [ ] **Step 2: Commit**
+
+```bash
+git add src/app/features/auth/domain/tokens.py
+git commit -m "feat(auth): domain primitives for access/refresh/ticket"
+```
+
+### Task L2: Refresh token repository
+
+**Files:**
+- Create: `src/app/features/auth/infrastructure/refresh_repository.py`
+
+- [ ] **Step 1: Write `refresh_repository.py`**
+
+```python
+from datetime import datetime, timedelta, timezone
+from uuid import UUID
+
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.features.auth.infrastructure.models import RefreshTokenModel
+
+
+class RefreshTokenRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._s = session
+
+    async def create(
+        self,
+        *,
+        client_id: UUID,
+        user_id: UUID | None,
+        token_hash: str,
+        scopes: list[str],
+        ttl_seconds: int,
+        parent_id: UUID | None = None,
+    ) -> RefreshTokenModel:
+        row = RefreshTokenModel(
+            client_id=client_id,
+            user_id=user_id,
+            token_hash=token_hash,
+            scopes=scopes,
+            expires_at=datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds),
+            parent_id=parent_id,
+        )
+        self._s.add(row)
+        await self._s.flush()
+        return row
+
+    async def get_by_hash(self, token_hash: str) -> RefreshTokenModel | None:
+        res = await self._s.execute(
+            select(RefreshTokenModel).where(RefreshTokenModel.token_hash == token_hash)
+        )
+        return res.scalar_one_or_none()
+
+    async def revoke(self, refresh_id: UUID) -> None:
+        await self._s.execute(
+            update(RefreshTokenModel)
+            .where(RefreshTokenModel.id == refresh_id)
+            .values(revoked_at=datetime.now(timezone.utc))
+        )
+
+    async def revoke_chain(self, root_id: UUID) -> None:
+        # Walk up + down: simplest version revokes the entire chain by parent walk.
+        # For scaffold: revoke this one + all descendants in a single recursive CTE.
+        from sqlalchemy import text
+
+        await self._s.execute(
+            text(
+                """
+                WITH RECURSIVE chain AS (
+                  SELECT id FROM refresh_tokens WHERE id = :rid
+                  UNION ALL
+                  SELECT rt.id FROM refresh_tokens rt JOIN chain c ON rt.parent_id = c.id
+                )
+                UPDATE refresh_tokens SET revoked_at = now()
+                WHERE id IN (SELECT id FROM chain) AND revoked_at IS NULL
+                """
+            ),
+            {"rid": root_id},
+        )
+```
+
+- [ ] **Step 2: Commit**
+
+```bash
+git add src/app/features/auth/infrastructure/refresh_repository.py
+git commit -m "feat(auth): refresh token repository with rotation chain support"
+```
+
+### Task L3: Token issuance command + handler
+
+**Files:**
+- Create: `src/app/features/auth/application/commands/issue_token.py`
+- Create: `src/app/features/auth/application/handlers/issue_token_handler.py`
+
+- [ ] **Step 1: Write `commands/issue_token.py`**
+
+```python
+from dataclasses import dataclass, field
+from uuid import UUID
+
+from app.core.mediator.base import Command
+from app.features.auth.domain.tokens import IssuedTokens
+
+
+@dataclass
+class IssueTokenCommand(Command[IssuedTokens]):
+    tenant_id: UUID
+    client_db_id: UUID
+    client_id: str
+    user_id: UUID | None
+    scopes: list[str]
+    issue_refresh: bool = True
+    parent_refresh_id: UUID | None = None
+    extra_claims: dict[str, str] = field(default_factory=dict)
+```
+
+- [ ] **Step 2: Write `handlers/issue_token_handler.py`**
+
+```python
+from dataclasses import dataclass
+
+from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
+
+from app.core.security.jwt import encode_access_token
+from app.core.security.keys import SigningKey
+from app.features.auth.application.commands.issue_token import IssueTokenCommand
+from app.features.auth.domain.tokens import (
+    IssuedTokens,
+    generate_refresh_token,
+    hash_refresh_token,
+)
+from app.features.auth.infrastructure.refresh_repository import RefreshTokenRepository
+from app.settings import Settings
+
+
+@dataclass
+class IssueTokenHandler:
+    settings: Settings
+    signing_key: SigningKey
+    sessionmaker: async_sessionmaker[AsyncSession]
+
+    async def __call__(self, cmd: IssueTokenCommand) -> IssuedTokens:
+        s = self.settings
+        audience = (
+            s.default_audience
+            if "protected-api" in cmd.scopes
+            else cmd.client_id
+        )
+        access = encode_access_token(
+            key=self.signing_key,
+            issuer=str(s.issuer_url),
+            subject=str(cmd.user_id or cmd.client_id),
+            audience=audience,
+            tenant_id=str(cmd.tenant_id),
+            client_id=cmd.client_id,
+            scopes=cmd.scopes,
+            ttl_seconds=s.access_token_ttl_seconds,
+        )
+
+        refresh_token: str | None = None
+        refresh_exp: int | None = None
+        if cmd.issue_refresh:
+            refresh_token = generate_refresh_token()
+            async with self.sessionmaker() as sess, sess.begin():
+                repo = RefreshTokenRepository(sess)
+                await repo.create(
+                    client_id=cmd.client_db_id,
+                    user_id=cmd.user_id,
+                    token_hash=hash_refresh_token(refresh_token),
+                    scopes=cmd.scopes,
+                    ttl_seconds=s.refresh_token_ttl_seconds,
+                    parent_id=cmd.parent_refresh_id,
+                )
+            refresh_exp = s.refresh_token_ttl_seconds
+
+        return IssuedTokens(
+            access_token=access,
+            expires_in=s.access_token_ttl_seconds,
+            refresh_token=refresh_token,
+            refresh_expires_in=refresh_exp,
+            scope=" ".join(cmd.scopes),
+        )
+```
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add src/app/features/auth/application/commands/issue_token.py \
+        src/app/features/auth/application/handlers/issue_token_handler.py
+git commit -m "feat(auth): IssueTokenCommand + handler"
+```
+
+### Task L4: Grant logic — password, client_credentials
+
+**Files:**
+- Create: `src/app/features/auth/application/grants/password.py`
+- Create: `src/app/features/auth/application/grants/client_credentials.py`
+
+- [ ] **Step 1: Write `grants/password.py`**
+
+```python
+from dataclasses import dataclass
+
+from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
+from starlette.requests import Request
+
+from app.core.errors.exceptions import (
+    InvalidGrant,
+    InvalidScope,
+    MissingTenantContext,
+    UnauthorizedClient,
+)
+from app.core.security.client_auth import authenticate_client
+from app.core.security.password import verify_password
+from app.core.tenancy.context import set_tenant_id, current_tenant_id
+from app.features.auth.application.commands.issue_token import IssueTokenCommand
+from app.features.users.infrastructure.repository import UserRepository
+
+
+@dataclass
+class PasswordGrant:
+    sessionmaker: async_sessionmaker[AsyncSession]
+    mediator: object  # avoid circular type; supports send(IssueTokenCommand)
+
+    async def handle(self, request: Request, form: dict[str, str]):
+        tenant = getattr(request.state, "tenant", None)
+        if tenant is None:
+            raise MissingTenantContext()
+        token = set_tenant_id(tenant.id)
+        try:
+            return await self._handle(request, form, tenant)
+        finally:
+            from app.core.tenancy.context import reset_tenant_id
+            reset_tenant_id(token)
+
+    async def _handle(self, request, form, tenant):
+        async with self.sessionmaker() as session:
+            client = (await authenticate_client(request, form, session)).model
+            if "password" not in client.grant_types:
+                raise UnauthorizedClient("Client not allowed to use password grant")
+
+            requested = form.get("scope", "").split()
+            if not set(requested).issubset(set(client.allowed_scopes)):
+                raise InvalidScope("Requested scope not allowed")
+
+            username = form.get("username", "")
+            password = form.get("password", "")
+            if not username or not password:
+                raise InvalidGrant("username and password required")
+
+            user = await UserRepository(session).get_by_email(username)
+            if user is None or not user.is_active or not verify_password(password, user.password_hash):
+                raise InvalidGrant("Invalid user credentials")
+
+            issue_refresh = "offline_access" in requested
+            cmd = IssueTokenCommand(
+                tenant_id=tenant.id,
+                client_db_id=client.id,
+                client_id=client.client_id,
+                user_id=user.id,
+                scopes=requested,
+                issue_refresh=issue_refresh,
+            )
+        return await self.mediator.send(cmd)  # type: ignore[attr-defined]
+```
+
+- [ ] **Step 2: Write `grants/client_credentials.py`**
+
+```python
+from dataclasses import dataclass
+
+from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
+from starlette.requests import Request
+
+from app.core.errors.exceptions import (
+    InvalidScope,
+    MissingTenantContext,
+    UnauthorizedClient,
+)
+from app.core.security.client_auth import authenticate_client
+from app.core.tenancy.context import set_tenant_id, reset_tenant_id
+from app.features.auth.application.commands.issue_token import IssueTokenCommand
+
+
+@dataclass
+class ClientCredentialsGrant:
+    sessionmaker: async_sessionmaker[AsyncSession]
+    mediator: object
+
+    async def handle(self, request: Request, form: dict[str, str]):
+        tenant = getattr(request.state, "tenant", None)
+        if tenant is None:
+            raise MissingTenantContext()
+        token = set_tenant_id(tenant.id)
+        try:
+            return await self._handle(request, form, tenant)
+        finally:
+            reset_tenant_id(token)
+
+    async def _handle(self, request, form, tenant):
+        async with self.sessionmaker() as session:
+            client = (await authenticate_client(request, form, session)).model
+            if "client_credentials" not in client.grant_types:
+                raise UnauthorizedClient("Client not allowed to use client_credentials")
+            requested = form.get("scope", "").split() or list(client.allowed_scopes)
+            if not set(requested).issubset(set(client.allowed_scopes)):
+                raise InvalidScope("Requested scope not allowed")
+            issue_refresh = "offline_access" in requested
+            cmd = IssueTokenCommand(
+                tenant_id=tenant.id,
+                client_db_id=client.id,
+                client_id=client.client_id,
+                user_id=None,
+                scopes=requested,
+                issue_refresh=issue_refresh,
+            )
+        return await self.mediator.send(cmd)  # type: ignore[attr-defined]
+```
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add src/app/features/auth/application/grants/password.py \
+        src/app/features/auth/application/grants/client_credentials.py
+git commit -m "feat(auth): password and client_credentials grants"
+```
+
+### Task L5: Refresh token grant
+
+**Files:**
+- Create: `src/app/features/auth/application/grants/refresh.py`
+
+- [ ] **Step 1: Write `refresh.py`**
+
+```python
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
+from starlette.requests import Request
+
+from app.core.errors.exceptions import InvalidGrant, MissingTenantContext, UnauthorizedClient
+from app.core.security.client_auth import authenticate_client
+from app.core.tenancy.context import reset_tenant_id, set_tenant_id
+from app.features.auth.application.commands.issue_token import IssueTokenCommand
+from app.features.auth.domain.tokens import hash_refresh_token
+from app.features.auth.infrastructure.refresh_repository import RefreshTokenRepository
+
+
+@dataclass
+class RefreshGrant:
+    sessionmaker: async_sessionmaker[AsyncSession]
+    mediator: object
+
+    async def handle(self, request: Request, form: dict[str, str]):
+        tenant = getattr(request.state, "tenant", None)
+        if tenant is None:
+            raise MissingTenantContext()
+        ctx = set_tenant_id(tenant.id)
+        try:
+            return await self._handle(request, form, tenant)
+        finally:
+            reset_tenant_id(ctx)
+
+    async def _handle(self, request, form, tenant):
+        rt = form.get("refresh_token")
+        if not rt:
+            raise InvalidGrant("refresh_token required")
+        token_hash = hash_refresh_token(rt)
+
+        async with self.sessionmaker() as session, session.begin():
+            client = (await authenticate_client(request, form, session)).model
+            if "refresh_token" not in client.grant_types:
+                raise UnauthorizedClient("Client not allowed to refresh")
+            repo = RefreshTokenRepository(session)
+            row = await repo.get_by_hash(token_hash)
+            if row is None:
+                raise InvalidGrant("Unknown refresh token")
+            if row.revoked_at is not None:
+                # replay detection — revoke the whole chain
+                await repo.revoke_chain(row.id)
+                raise InvalidGrant("Refresh token reuse detected")
+            if row.expires_at < datetime.now(timezone.utc):
+                raise InvalidGrant("Refresh token expired")
+            if row.client_id != client.id:
+                raise InvalidGrant("Refresh token does not match client")
+
+            await repo.revoke(row.id)
+            cmd = IssueTokenCommand(
+                tenant_id=tenant.id,
+                client_db_id=client.id,
+                client_id=client.client_id,
+                user_id=row.user_id,
+                scopes=list(row.scopes),
+                issue_refresh=True,
+                parent_refresh_id=row.id,
+            )
+        return await self.mediator.send(cmd)  # type: ignore[attr-defined]
+```
+
+- [ ] **Step 2: Commit**
+
+```bash
+git add src/app/features/auth/application/grants/refresh.py
+git commit -m "feat(auth): refresh_token grant with rotation + replay detection"
+```
+
+### Task L6: Ticket exchange grant
+
+**Files:**
+- Create: `src/app/features/auth/application/grants/ticket_exchange.py`
+
+- [ ] **Step 1: Write `ticket_exchange.py`**
+
+```python
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
+from starlette.requests import Request
+
+from app.core.errors.exceptions import InvalidClient, InvalidGrant
+from app.core.security.client_auth import authenticate_client
+from app.core.tenancy.context import TenantContext, reset_tenant_id, set_tenant_id
+from app.core.logging.context import tenant_id_var, tenant_slug_var
+from app.features.auth.application.commands.issue_token import IssueTokenCommand
+from app.features.clients.infrastructure.models import OAuthClientModel
+from app.features.sso.infrastructure.models import SsoTicketModel
+from app.features.tenants.infrastructure.models import TenantModel
+
+
+@dataclass
+class TicketExchangeGrant:
+    sessionmaker: async_sessionmaker[AsyncSession]
+    mediator: object
+
+    async def handle(self, request: Request, form: dict[str, str]):
+        ticket_value = form.get("ticket")
+        if not ticket_value:
+            raise InvalidGrant("ticket required")
+
+        async with self.sessionmaker() as session, session.begin():
+            res = await session.execute(
+                select(SsoTicketModel)
+                .where(SsoTicketModel.ticket == ticket_value)
+                .with_for_update()
+            )
+            ticket = res.scalar_one_or_none()
+            if ticket is None:
+                raise InvalidGrant("Unknown ticket")
+            if ticket.consumed_at is not None:
+                raise InvalidGrant("Ticket already consumed")
+            if ticket.expires_at < datetime.now(timezone.utc):
+                raise InvalidGrant("Ticket expired")
+
+            tenant_row = await session.get(TenantModel, ticket.tenant_id)
+            if tenant_row is None or not tenant_row.is_active:
+                raise InvalidGrant("Tenant inactive")
+
+            ctx_tok = set_tenant_id(ticket.tenant_id)
+            rid_tok = tenant_id_var.set(str(ticket.tenant_id))
+            slug_tok = tenant_slug_var.set(tenant_row.slug)
+            request.state.tenant = TenantContext(id=ticket.tenant_id, slug=tenant_row.slug)
+            try:
+                ac = await authenticate_client(request, form, session)
+                client: OAuthClientModel = ac.model
+                if "ticket_exchange" not in client.grant_types:
+                    raise InvalidClient("Client not allowed to exchange tickets")
+
+                # atomic consume
+                from sqlalchemy import update
+                await session.execute(
+                    update(SsoTicketModel)
+                    .where(SsoTicketModel.id == ticket.id, SsoTicketModel.consumed_at.is_(None))
+                    .values(consumed_at=datetime.now(timezone.utc))
+                )
+
+                requested = form.get("scope", "").split() or list(client.allowed_scopes)
+                if not set(requested).issubset(set(client.allowed_scopes)):
+                    raise InvalidGrant("Requested scope not allowed")
+
+                cmd = IssueTokenCommand(
+                    tenant_id=ticket.tenant_id,
+                    client_db_id=client.id,
+                    client_id=client.client_id,
+                    user_id=ticket.user_id,
+                    scopes=requested,
+                    issue_refresh="offline_access" in requested,
+                )
+                return await self.mediator.send(cmd)  # type: ignore[attr-defined]
+            finally:
+                tenant_slug_var.reset(slug_tok)
+                tenant_id_var.reset(rid_tok)
+                reset_tenant_id(ctx_tok)
+```
+
+- [ ] **Step 2: Commit**
+
+```bash
+git add src/app/features/auth/application/grants/ticket_exchange.py
+git commit -m "feat(auth): ticket_exchange grant with tenant inference"
+```
+
+### Task L7: Token endpoint router
+
+**Files:**
+- Create: `src/app/features/auth/api/token.py`
+
+- [ ] **Step 1: Write `token.py`**
+
+```python
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import JSONResponse
+
+from app.core.errors.exceptions import InvalidRequest, UnsupportedGrantType
+from app.core.ratelimit.dependency import enforce_token_rl
+from app.features.auth.domain.tokens import IssuedTokens
+
+router = APIRouter()
+
+
+@router.post("/connect/token", dependencies=[Depends(enforce_token_rl)])
+async def token_endpoint(request: Request) -> JSONResponse:
+    form = dict((await request.form()).multi_items())
+    form = {k: str(v) for k, v in form.items()}
+    grant_type = form.get("grant_type")
+    if not grant_type:
+        raise InvalidRequest("grant_type required")
+
+    grants = request.app.state.grants
+    grant = grants.get(grant_type)
+    if grant is None:
+        raise UnsupportedGrantType(grant_type)
+
+    issued: IssuedTokens = await grant.handle(request, form)
+    body: dict[str, object] = {
+        "access_token": issued.access_token,
+        "token_type": "Bearer",
+        "expires_in": issued.expires_in,
+        "scope": issued.scope,
+    }
+    if issued.refresh_token:
+        body["refresh_token"] = issued.refresh_token
+        body["refresh_expires_in"] = issued.refresh_expires_in
+    return JSONResponse(body)
+```
+
+- [ ] **Step 2: Commit**
+
+```bash
+git add src/app/features/auth/api/token.py
+git commit -m "feat(auth): /connect/token endpoint dispatcher"
+```
+
+### Task L8: Discovery + JWKS endpoints
+
+**Files:**
+- Create: `src/app/features/auth/api/discovery.py`
+- Create: `src/app/features/auth/api/jwks.py`
+
+- [ ] **Step 1: Write `discovery.py`**
+
+```python
+from fastapi import APIRouter, Depends
+from fastapi.responses import JSONResponse
+
+from app.settings import Settings, get_settings
+
+router = APIRouter()
+
+
+@router.get("/.well-known/openid-configuration")
+def discovery(settings: Settings = Depends(get_settings)) -> JSONResponse:
+    issuer = str(settings.issuer_url)
+    base = issuer if issuer.endswith("/") else issuer + "/"
+    doc = {
+        "issuer": issuer,
+        "token_endpoint": f"{base}connect/token",
+        "jwks_uri": f"{base}.well-known/jwks",
+        "grant_types_supported": [
+            "client_credentials",
+            "password",
+            "refresh_token",
+            "ticket_exchange",
+        ],
+        "scopes_supported": list(settings.oauth_scopes_supported),
+        "claims_supported": ["aud", "exp", "iat", "iss", "sub", "tenant_id"],
+        "id_token_signing_alg_values_supported": ["RS256"],
+        "subject_types_supported": ["public"],
+        "prompt_values_supported": ["consent", "login", "none", "select_account"],
+        "token_endpoint_auth_methods_supported": [
+            "client_secret_post",
+            "private_key_jwt",
+            "client_secret_basic",
+        ],
+        "require_pushed_authorization_requests": False,
+        "claims_parameter_supported": False,
+        "request_parameter_supported": False,
+        "request_uri_parameter_supported": False,
+        "tls_client_certificate_bound_access_tokens": False,
+        "authorization_response_iss_parameter_supported": True,
+    }
+    return JSONResponse(doc)
+```
+
+- [ ] **Step 2: Write `jwks.py`**
+
+```python
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
+from sqlalchemy import select
+
+from app.features.auth.infrastructure.models import SigningKeyModel
+
+router = APIRouter()
+
+
+@router.get("/.well-known/jwks")
+async def jwks(request: Request) -> JSONResponse:
+    sm = request.app.state.sessionmaker
+    async with sm() as s:
+        res = await s.execute(select(SigningKeyModel).where(SigningKeyModel.is_active.is_(True)))
+        keys = [row.public_jwk for row in res.scalars().all()]
+    return JSONResponse(
+        {"keys": keys}, headers={"Cache-Control": "public, max-age=300"}
+    )
+```
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add src/app/features/auth/api/discovery.py src/app/features/auth/api/jwks.py
+git commit -m "feat(auth): discovery + jwks endpoints"
+```
+
+---
+
+## Phase M — SSO ticket feature
+
+### Task M1: Ticket repository + endpoint
+
+**Files:**
+- Create: `src/app/features/sso/infrastructure/repository.py`
+- Create: `src/app/features/sso/application/generate_ticket.py`
+- Create: `src/app/features/sso/api/router.py`
+- Create: `src/app/core/security/jwt_auth_dep.py`
+
+- [ ] **Step 1: Write `sso/infrastructure/repository.py`**
+
+```python
+from datetime import datetime, timedelta, timezone
+from uuid import UUID
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.features.auth.domain.tokens import generate_ticket
+from app.features.sso.infrastructure.models import SsoTicketModel
+
+
+class SsoTicketRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._s = session
+
+    async def create(
+        self,
+        *,
+        user_id: UUID,
+        issuing_client_id: UUID,
+        ttl_seconds: int,
+    ) -> SsoTicketModel:
+        row = SsoTicketModel(
+            ticket=generate_ticket(),
+            user_id=user_id,
+            issuing_client_id=issuing_client_id,
+            expires_at=datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds),
+        )
+        self._s.add(row)
+        await self._s.flush()
+        return row
+```
+
+- [ ] **Step 2: Write `core/security/jwt_auth_dep.py`**
+
+```python
+from dataclasses import dataclass
+from uuid import UUID
+
+from fastapi import Depends, Request
+
+from app.core.errors.exceptions import AuthenticationError, AuthorizationError
+from app.core.security.jwt import decode_access_token
+from app.core.security.keys import SigningKey
+from app.settings import Settings, get_settings
+
+
+@dataclass
+class Principal:
+    user_id: UUID | None
+    client_id: str
+    scopes: set[str]
+    tenant_id: UUID
+
+
+def require_access_token(*required_scopes: str):
+    async def dep(
+        request: Request,
+        settings: Settings = Depends(get_settings),
+    ) -> Principal:
+        authz = request.headers.get("authorization", "")
+        if not authz.lower().startswith("bearer "):
+            raise AuthenticationError("Bearer token required")
+        token = authz[7:]
+        key: SigningKey = request.app.state.signing_key
+        try:
+            claims = decode_access_token(token, key.public_jwk)
+        except Exception as exc:
+            raise AuthenticationError(f"Invalid token: {exc}") from exc
+
+        scopes = set(str(claims.get("scope", "")).split())
+        missing = set(required_scopes) - scopes
+        if missing:
+            raise AuthorizationError(f"Missing scopes: {' '.join(missing)}")
+        tenant = getattr(request.state, "tenant", None)
+        token_tid = UUID(str(claims["tenant_id"]))
+        if tenant is None or tenant.id != token_tid:
+            raise AuthorizationError("Token tenant mismatch")
+        return Principal(
+            user_id=UUID(str(claims["sub"])) if claims.get("token_use") == "access" and claims.get("sub") else None,
+            client_id=str(claims["client_id"]),
+            scopes=scopes,
+            tenant_id=token_tid,
+        )
+
+    return dep
+```
+
+- [ ] **Step 3: Write `sso/application/generate_ticket.py`**
+
+```python
+from dataclasses import dataclass
+
+from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
+
+from app.core.errors.exceptions import AuthorizationError
+from app.core.security.jwt_auth_dep import Principal
+from app.features.clients.infrastructure.repository import OAuthClientRepository
+from app.features.sso.infrastructure.repository import SsoTicketRepository
+from app.settings import Settings
+
+
+_ALLOWED_SCOPES = {"protected-api", "cms:manage", "isq:manage"}
+
+
+@dataclass
+class GenerateTicketService:
+    settings: Settings
+    sessionmaker: async_sessionmaker[AsyncSession]
+
+    async def execute(self, principal: Principal) -> str:
+        if principal.scopes.isdisjoint(_ALLOWED_SCOPES):
+            raise AuthorizationError("Insufficient scope")
+        if principal.user_id is None:
+            raise AuthorizationError("User context required")
+        async with self.sessionmaker() as s, s.begin():
+            client = await OAuthClientRepository(s).get_by_client_id(principal.client_id)
+            if client is None:
+                raise AuthorizationError("Unknown client")
+            row = await SsoTicketRepository(s).create(
+                user_id=principal.user_id,
+                issuing_client_id=client.id,
+                ttl_seconds=self.settings.ticket_ttl_seconds,
+            )
+            return row.ticket
+```
+
+- [ ] **Step 4: Write `sso/api/router.py`**
+
+```python
+from fastapi import APIRouter, Depends, Request
+
+from app.core.ratelimit.dependency import enforce_general_rl
+from app.core.security.jwt_auth_dep import Principal, require_access_token
+
+router = APIRouter(prefix="/sso", tags=["sso"])
+
+
+@router.post(
+    "/generate-ticket",
+    dependencies=[Depends(enforce_general_rl)],
+)
+async def generate_ticket(
+    request: Request,
+    principal: Principal = Depends(require_access_token()),
+) -> dict[str, str]:
+    service = request.app.state.generate_ticket_service
+    ticket = await service.execute(principal)
+    return {"ticket": ticket}
+```
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/app/features/sso/ src/app/core/security/jwt_auth_dep.py
+git commit -m "feat(sso): generate-ticket endpoint + JWT auth dep"
+```
+
+---
+
+## Phase N — Health + versioning + OpenAPI
+
+### Task N1: Health + versioning router
+
+**Files:**
+- Create: `src/app/features/health/router.py`
+- Create: `src/app/core/versioning/router.py`
+
+- [ ] **Step 1: Write `features/health/router.py`**
+
+```python
+from fastapi import APIRouter, Request
+from sqlalchemy import text
+
+router = APIRouter(tags=["health"])
+
+
+@router.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@router.get("/ready")
+async def ready(request: Request) -> dict[str, str]:
+    sm = request.app.state.sessionmaker
+    async with sm() as s:
+        await s.execute(text("SELECT 1"))
+    return {"status": "ready"}
+```
+
+- [ ] **Step 2: Write `core/versioning/router.py`**
+
+```python
+from fastapi import APIRouter
+
+from app.features.sso.api.router import router as sso_router
+
+
+def build_v1_router() -> APIRouter:
+    r = APIRouter(prefix="/api/v1")
+    r.include_router(sso_router)
+    return r
+```
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add src/app/features/health/router.py src/app/core/versioning/router.py
+git commit -m "feat(api): health + versioned router factory"
+```
+
+### Task N2: OpenAPI customization
+
+**Files:**
+- Create: `src/app/core/openapi/schema.py`
+
+- [ ] **Step 1: Write `schema.py`**
+
+```python
+from typing import Any
+
+from fastapi import FastAPI
+from fastapi.openapi.utils import get_openapi
+
+from app.settings import Settings
+
+
+def apply_openapi(app: FastAPI, settings: Settings) -> None:
+    def custom() -> dict[str, Any]:
+        if app.openapi_schema:
+            return app.openapi_schema
+        schema = get_openapi(
+            title="Auth Server",
+            version=app.version,
+            description="Multi-tenant OAuth 2.0 authorization server",
+            routes=app.routes,
+            servers=[{"url": str(settings.issuer_url)}],
+        )
+        comps = schema.setdefault("components", {})
+        security = comps.setdefault("securitySchemes", {})
+        security["bearer"] = {"type": "http", "scheme": "bearer", "bearerFormat": "JWT"}
+        security["oauth2_password"] = {
+            "type": "oauth2",
+            "flows": {
+                "password": {
+                    "tokenUrl": f"{settings.issuer_url}connect/token",
+                    "scopes": {s: s for s in settings.oauth_scopes_supported},
+                }
+            },
+        }
+        security["oauth2_client_credentials"] = {
+            "type": "oauth2",
+            "flows": {
+                "clientCredentials": {
+                    "tokenUrl": f"{settings.issuer_url}connect/token",
+                    "scopes": {s: s for s in settings.oauth_scopes_supported},
+                }
+            },
+        }
+        # Document X-Tenant-Id on every non-exempt path
+        exempt = {
+            "/health",
+            "/ready",
+            "/.well-known/openid-configuration",
+            "/.well-known/jwks",
+            "/connect/token",
+        }
+        param = {
+            "name": "x-tenant-id",
+            "in": "header",
+            "required": False,
+            "schema": {"type": "string"},
+            "description": "Tenant slug. Required for tenant-scoped routes.",
+        }
+        for path, item in schema.get("paths", {}).items():
+            if path in exempt:
+                continue
+            for method in ("get", "post", "put", "delete", "patch"):
+                op = item.get(method)
+                if op is None:
+                    continue
+                params = op.setdefault("parameters", [])
+                if not any(p.get("name") == "x-tenant-id" for p in params):
+                    params.append(param)
+        app.openapi_schema = schema
+        return schema
+
+    app.openapi = custom  # type: ignore[assignment]
+```
+
+- [ ] **Step 2: Commit**
+
+```bash
+git add src/app/core/openapi/schema.py
+git commit -m "feat(openapi): custom schema with security schemes + tenant header"
+```
+
+---
+
+## Phase O — Lifespan + main + seeder
+
+### Task O1: Signing key bootstrap + seeder
+
+**Files:**
+- Create: `src/app/core/security/jwks.py` (key bootstrap into DB)
+- Create: `src/app/features/tenants/infrastructure/seeder.py`
+
+- [ ] **Step 1: Write `core/security/jwks.py`**
+
+```python
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
+
+from app.core.security.keys import SigningKey
+from app.features.auth.infrastructure.models import SigningKeyModel
+
+
+async def ensure_signing_key_row(
+    sm: async_sessionmaker[AsyncSession], key: SigningKey
+) -> None:
+    async with sm() as s, s.begin():
+        res = await s.execute(select(SigningKeyModel).where(SigningKeyModel.kid == key.kid))
+        existing = res.scalar_one_or_none()
+        if existing is None:
+            s.add(
+                SigningKeyModel(
+                    kid=key.kid,
+                    algorithm="RS256",
+                    public_jwk=key.public_jwk,
+                    is_active=True,
+                )
+            )
+```
+
+- [ ] **Step 2: Write `features/tenants/infrastructure/seeder.py`**
+
+```python
+import structlog
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
+
+from app.core.security.password import hash_password
+from app.core.tenancy.context import reset_tenant_id, set_tenant_id
+from app.features.clients.infrastructure.models import OAuthClientModel
+from app.features.scopes.infrastructure.models import ScopeModel
+from app.features.tenants.infrastructure.models import TenantModel
+from app.features.users.infrastructure.models import UserModel
+from app.settings import Settings
+
+log = structlog.get_logger()
+
+_DEFAULT_SCOPES = [
+    ("openid", "OpenID Connect"),
+    ("offline_access", "Issue refresh tokens"),
+    ("protected-api", "Access protected API"),
+    ("cms:manage", "Manage CMS"),
+    ("isq:manage", "Manage ISQ"),
+]
+
+
+async def maybe_seed(sm: async_sessionmaker[AsyncSession], settings: Settings) -> None:
+    if not settings.seed_enabled:
+        return
+    async with sm() as s:
+        res = await s.execute(select(TenantModel))
+        if res.first() is not None:
+            return
+
+    if not settings.seed_admin_email or not settings.seed_admin_password or not settings.seed_client_secret:
+        log.warning("seed_skipped", reason="missing admin/client env")
+        return
+
+    async with sm() as s, s.begin():
+        tenant = TenantModel(
+            slug=settings.seed_tenant_slug,
+            name=settings.seed_tenant_name,
+            is_active=True,
+        )
+        s.add(tenant)
+        await s.flush()
+
+        ctx_tok = set_tenant_id(tenant.id)
+        try:
+            for name, desc in _DEFAULT_SCOPES:
+                s.add(ScopeModel(name=name, description=desc))
+
+            user = UserModel(
+                email=settings.seed_admin_email,
+                password_hash=hash_password(settings.seed_admin_password.get_secret_value()),
+                is_active=True,
+            )
+            s.add(user)
+
+            client = OAuthClientModel(
+                client_id=settings.seed_client_id,
+                client_secret_hash=hash_password(settings.seed_client_secret.get_secret_value()),
+                client_name="Default Client",
+                grant_types=["password", "client_credentials", "refresh_token", "ticket_exchange"],
+                allowed_scopes=[s[0] for s in _DEFAULT_SCOPES],
+                token_endpoint_auth_method="client_secret_post",
+            )
+            s.add(client)
+        finally:
+            reset_tenant_id(ctx_tok)
+
+    log.info(
+        "seed_complete",
+        tenant_slug=settings.seed_tenant_slug,
+        admin_email=settings.seed_admin_email,
+        client_id=settings.seed_client_id,
+    )
+```
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add src/app/core/security/jwks.py src/app/features/tenants/infrastructure/seeder.py
+git commit -m "feat(seed): signing key bootstrap + default tenant/admin/client seed"
+```
+
+### Task O2: Background purger + lifespan
+
+**Files:**
+- Create: `src/app/lifespan.py`
+
+- [ ] **Step 1: Write `lifespan.py`**
+
+```python
+import asyncio
+from contextlib import asynccontextmanager
+
+import structlog
+from fastapi import FastAPI
+from sqlalchemy import text
+
+from app.core.db.engine import build_engine
+from app.core.db.session import build_sessionmaker
+from app.core.db import tenancy_hook  # noqa: F401  registers event listeners
+from app.core.logging.setup import configure_logging
+from app.core.mediator.pipeline import HandlerRegistry, Mediator
+from app.core.ratelimit.bucket import TokenBucketLimiter
+from app.core.security.jwks import ensure_signing_key_row
+from app.core.security.keys import load_signing_key
+from app.core.tenancy.resolver import TenantResolver
+from app.features.auth.application.commands.issue_token import IssueTokenCommand
+from app.features.auth.application.grants.client_credentials import ClientCredentialsGrant
+from app.features.auth.application.grants.password import PasswordGrant
+from app.features.auth.application.grants.refresh import RefreshGrant
+from app.features.auth.application.grants.ticket_exchange import TicketExchangeGrant
+from app.features.auth.application.handlers.issue_token_handler import IssueTokenHandler
+from app.features.sso.application.generate_ticket import GenerateTicketService
+from app.features.tenants.infrastructure.seeder import maybe_seed
+from app.settings import get_settings
+
+log = structlog.get_logger()
+
+
+async def _purge_loop(sm) -> None:
+    while True:
+        await asyncio.sleep(300)
+        try:
+            async with sm() as s, s.begin():
+                await s.execute(
+                    text(
+                        "DELETE FROM refresh_tokens WHERE expires_at < now() - interval '7 days'"
+                    )
+                )
+                await s.execute(
+                    text(
+                        "DELETE FROM sso_tickets WHERE expires_at < now() - interval '7 days'"
+                    )
+                )
+        except Exception:
+            log.exception("purge_failed")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings = get_settings()
+    configure_logging(settings)
+
+    engine = build_engine(settings)
+    async with engine.connect() as conn:
+        await conn.execute(text("SELECT 1"))
+    sm = build_sessionmaker(engine)
+
+    key = load_signing_key(settings)
+    await ensure_signing_key_row(sm, key)
+    await maybe_seed(sm, settings)
+
+    registry = HandlerRegistry()
+    registry.register(IssueTokenCommand, IssueTokenHandler(settings, key, sm))
+    mediator = Mediator(registry)
+
+    grants = {
+        "password": PasswordGrant(sm, mediator),
+        "client_credentials": ClientCredentialsGrant(sm, mediator),
+        "refresh_token": RefreshGrant(sm, mediator),
+        "ticket_exchange": TicketExchangeGrant(sm, mediator),
+    }
+
+    app.state.engine = engine
+    app.state.sessionmaker = sm
+    app.state.signing_key = key
+    app.state.mediator = mediator
+    app.state.grants = grants
+    app.state.rate_limiter = TokenBucketLimiter(sm)
+    app.state.tenant_resolver = TenantResolver(sm)
+    app.state.generate_ticket_service = GenerateTicketService(settings, sm)
+
+    purge_task = asyncio.create_task(_purge_loop(sm))
+    log.info("startup_complete", env=settings.env)
+    try:
+        yield
+    finally:
+        purge_task.cancel()
+        try:
+            await purge_task
+        except asyncio.CancelledError:
+            pass
+        await engine.dispose()
+        log.info("shutdown_complete")
+```
+
+- [ ] **Step 2: Commit**
+
+```bash
+git add src/app/lifespan.py
+git commit -m "feat(lifespan): wire DB, signing key, seed, grants, mediator, purger"
+```
+
+### Task O3: FastAPI factory in `main.py`
+
+**Files:**
+- Create: `src/app/main.py`
+
+- [ ] **Step 1: Write `main.py`**
+
+```python
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.core.errors.handlers import register_error_handlers
+from app.core.middleware.access_log import AccessLogMiddleware
+from app.core.middleware.request_id import RequestIDMiddleware
+from app.core.openapi.schema import apply_openapi
+from app.core.tenancy.middleware import TenantMiddleware
+from app.core.tenancy.resolver import TenantResolver
+from app.core.versioning.router import build_v1_router
+from app.features.auth.api.discovery import router as discovery_router
+from app.features.auth.api.jwks import router as jwks_router
+from app.features.auth.api.token import router as token_router
+from app.features.health.router import router as health_router
+from app.lifespan import lifespan
+from app.settings import get_settings
+
+
+def create_app() -> FastAPI:
+    settings = get_settings()
+    app = FastAPI(
+        title="Auth Server",
+        version="0.1.0",
+        lifespan=lifespan,
+        default_response_class=__import__("fastapi.responses", fromlist=["ORJSONResponse"]).ORJSONResponse,
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(settings.cors_allow_origins),
+        allow_credentials=settings.cors_allow_credentials,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        max_age=600,
+    )
+
+    # Tenant middleware is wired AFTER state is populated in lifespan, but Starlette
+    # only allows middleware registration before app start. We resolve sessionmaker
+    # lazily via a thin shim:
+    class LazyResolver:
+        def __init__(self, app_ref: FastAPI) -> None:
+            self._app = app_ref
+
+        async def by_slug(self, slug):
+            return await TenantResolver(self._app.state.sessionmaker).by_slug(slug)
+
+        async def by_id(self, tid):
+            return await TenantResolver(self._app.state.sessionmaker).by_id(tid)
+
+    app.add_middleware(TenantMiddleware, resolver=LazyResolver(app))  # type: ignore[arg-type]
+    app.add_middleware(AccessLogMiddleware)
+    app.add_middleware(RequestIDMiddleware)
+
+    register_error_handlers(app)
+
+    app.include_router(health_router)
+    app.include_router(discovery_router)
+    app.include_router(jwks_router)
+    app.include_router(token_router)
+    app.include_router(build_v1_router())
+
+    apply_openapi(app, settings)
+    return app
+
+
+app = create_app()
+```
+
+- [ ] **Step 2: Smoke check — boot and hit `/health`**
+
+```bash
+docker compose up -d postgres
+uv run alembic upgrade head
+# Generate test key if not done already:
+openssl genrsa -out private.pem 2048 2>/dev/null
+export APP_OAUTH_PRIVATE_KEY="$(awk 'BEGIN{ORS="\\n"} {print}' private.pem)"
+export APP_OAUTH_ACTIVE_KID=local-test
+export APP_ISSUER_URL=http://localhost:5001/
+export APP_DATABASE_URL=postgresql+asyncpg://app:app@localhost:5432/auth
+export APP_LOG_FORMAT=console
+export APP_SEED_ADMIN_EMAIL=admin@example.com
+export APP_SEED_ADMIN_PASSWORD=ChangeMe!123
+export APP_SEED_CLIENT_SECRET=default-client-secret
+export APP_SEED_TENANT_SLUG=lansongxanh
+uv run uvicorn app.main:app --port 5001 &
+sleep 2
+curl -s http://localhost:5001/health
+kill %1
+```
+Expected: `{"status":"ok"}`
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add src/app/main.py
+git commit -m "feat(app): FastAPI factory with middleware, routers, openapi"
+```
+
+---
+
+## Phase P — Docker + compose
+
+### Task P1: Dockerfile + compose
+
+**Files:**
+- Create: `Dockerfile`
+- Create: `docker-compose.yml`
+- Create: `docker-compose.override.yml`
+
+- [ ] **Step 1: Write `Dockerfile`**
+
+```dockerfile
+# syntax=docker/dockerfile:1.7
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.5-python3.14-bookworm-slim
+FROM ${UV_IMAGE} AS builder
+WORKDIR /app
+ENV UV_LINK_MODE=copy UV_COMPILE_BYTECODE=1
+COPY pyproject.toml uv.lock ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-install-project --no-dev
+COPY src ./src
+COPY migrations ./migrations
+COPY alembic.ini ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev
+
+FROM python:3.14-slim-bookworm AS runtime
+RUN useradd -r -u 1000 app && apt-get update \
+    && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=builder --chown=app /app /app
+ENV PATH="/app/.venv/bin:$PATH" \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+USER app
+EXPOSE 5001
+HEALTHCHECK --interval=20s --timeout=3s --start-period=15s \
+  CMD curl -fsS http://127.0.0.1:5001/health || exit 1
+CMD ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 5001"]
+```
+
+- [ ] **Step 2: Write `docker-compose.yml`**
+
+```yaml
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: auth
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d auth"]
+      interval: 5s
+      retries: 10
+    ports:
+      - "5432:5432"
+
+  api:
+    build: .
+    env_file: .env
+    environment:
+      APP_DATABASE_URL: postgresql+asyncpg://app:app@postgres:5432/auth
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "5001:5001"
+
+volumes:
+  pgdata: {}
+```
+
+- [ ] **Step 3: Write `docker-compose.override.yml`**
+
+```yaml
+services:
+  api:
+    build:
+      target: builder
+    volumes:
+      - ./src:/app/src
+      - ./migrations:/app/migrations
+      - ./alembic.ini:/app/alembic.ini
+    command: >
+      sh -c "alembic upgrade head &&
+             uv run uvicorn app.main:app --host 0.0.0.0 --port 5001 --reload --reload-dir /app/src"
+    ports:
+      - "5001:5001"
+      - "5678:5678"
+```
+
+- [ ] **Step 4: Smoke test**
+
+```bash
+docker compose down -v
+docker compose build
+docker compose up -d
+sleep 10
+curl -s http://localhost:5001/health
+curl -s http://localhost:5001/.well-known/openid-configuration | head -c 200
+docker compose down
+```
+Expected: health JSON + discovery doc beginning with `{"issuer":"http://localhost:5001/",...`
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add Dockerfile docker-compose.yml docker-compose.override.yml
+git commit -m "feat(docker): multi-stage build + compose with postgres"
+```
+
+---
+
+## Phase Q — GitHub Actions
+
+### Task Q1: CI workflow
+
+**Files:**
+- Create: `.github/workflows/ci.yml`
+
+- [ ] **Step 1: Write `ci.yml`**
+
+```yaml
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+        with:
+          enable-cache: true
+      - run: uv sync --frozen
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+
+  typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+        with:
+          enable-cache: true
+      - run: uv sync --frozen
+      - run: uv run mypy src/
+
+  migrations:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: app
+          POSTGRES_PASSWORD: app
+          POSTGRES_DB: auth
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U app -d auth"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      APP_ISSUER_URL: http://localhost:5001/
+      APP_DATABASE_URL: postgresql+asyncpg://app:app@localhost:5432/auth
+      APP_OAUTH_PRIVATE_KEY: dummy
+      APP_OAUTH_ACTIVE_KID: dummy
+      APP_SEED_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+        with:
+          enable-cache: true
+      - run: uv sync --frozen
+      - run: uv run alembic upgrade head
+      - run: uv run alembic check
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+        with:
+          enable-cache: true
+      - run: uv sync --frozen
+      - run: uv run pip-audit --strict
+      - uses: aquasecurity/trivy-action@0.24.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          ignore-unfixed: "true"
+```
+
+- [ ] **Step 2: Commit**
+
+```bash
+git add .github/workflows/ci.yml
+git commit -m "ci: lint, typecheck, alembic drift, security scan"
+```
+
+### Task Q2: Release workflow
+
+**Files:**
+- Create: `.github/workflows/release.yml`
+
+- [ ] **Step 1: Write `release.yml`**
+
+```yaml
+name: release
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=ref,event=tag
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+```
+
+- [ ] **Step 2: Commit**
+
+```bash
+git add .github/workflows/release.yml
+git commit -m "ci: build + push multi-arch image to GHCR"
+```
+
+---
+
+## Phase R — End-to-end manual verification
+
+### Task R1: Full smoke test of every flow
+
+**Files:** none (verification only)
+
+- [ ] **Step 1: Boot stack from scratch**
+
+```bash
+docker compose down -v
+# Generate key + write into .env (paste as one-line PEM)
+openssl genrsa -out private.pem 2048 2>/dev/null
+PEM_LINE=$(awk 'BEGIN{ORS="\\n"} {print}' private.pem)
+sed -i "s|^APP_OAUTH_PRIVATE_KEY=.*|APP_OAUTH_PRIVATE_KEY=\"$PEM_LINE\"|" .env
+docker compose up -d --build
+sleep 15
+docker compose logs --tail=50 api
+```
+Expected: log lines `startup_complete env=dev` and `seed_complete tenant_slug=lansongxanh ...`
+
+- [ ] **Step 2: Discovery + JWKS (no tenant header)**
+
+```bash
+curl -s http://localhost:5001/.well-known/openid-configuration
+curl -s http://localhost:5001/.well-known/jwks
+```
+Expected: discovery JSON matches `api.md` shape; JWKS returns one RS256 key.
+
+- [ ] **Step 3: Password grant**
+
+```bash
+curl -s -X POST http://localhost:5001/connect/token \
+  -H 'content-type: application/x-www-form-urlencoded' \
+  -H 'x-tenant-id: lansongxanh' \
+  -d 'grant_type=password' \
+  -d 'client_id=default-client' \
+  -d 'client_secret=default-client-secret' \
+  -d 'username=admin@example.com' \
+  -d 'password=ChangeMe!123' \
+  -d 'scope=protected-api offline_access'
+```
+Expected: JSON with `access_token`, `refresh_token`, `expires_in=5400`, `refresh_expires_in=129600`.
+
+- [ ] **Step 4: Refresh grant**
+
+Take `refresh_token` from previous step:
+
+```bash
+curl -s -X POST http://localhost:5001/connect/token \
+  -H 'content-type: application/x-www-form-urlencoded' \
+  -H 'x-tenant-id: lansongxanh' \
+  -d 'grant_type=refresh_token' \
+  -d 'client_id=default-client' \
+  -d 'client_secret=default-client-secret' \
+  -d "refresh_token=$RT"
+```
+Expected: new access + refresh pair. Old refresh now revoked (a second call with same RT returns `invalid_grant`).
+
+- [ ] **Step 5: Generate ticket**
+
+```bash
+curl -s -X POST http://localhost:5001/api/v1/sso/generate-ticket \
+  -H "authorization: Bearer $ACCESS" \
+  -H 'x-tenant-id: lansongxanh'
+```
+Expected: `{"ticket":"<64-hex-chars>"}`.
+
+- [ ] **Step 6: Ticket exchange (no tenant header)**
+
+```bash
+curl -s -X POST http://localhost:5001/connect/token \
+  -H 'content-type: application/x-www-form-urlencoded' \
+  -d 'grant_type=ticket_exchange' \
+  -d 'client_id=default-client' \
+  -d 'client_secret=default-client-secret' \
+  -d "ticket=$TICKET" \
+  -d 'scope=protected-api offline_access'
+```
+Expected: access + refresh token pair. Second call with same ticket returns `invalid_grant`.
+
+- [ ] **Step 7: Rate limit**
+
+```bash
+for i in $(seq 1 15); do
+  curl -s -o /dev/null -w "%{http_code}\n" -X POST http://localhost:5001/connect/token \
+    -H 'content-type: application/x-www-form-urlencoded' \
+    -H 'x-tenant-id: lansongxanh' \
+    -d 'grant_type=password' \
+    -d 'client_id=default-client' \
+    -d 'client_secret=wrong' \
+    -d 'username=admin@example.com' \
+    -d 'password=wrong'
+done
+```
+Expected: first 10 return 401, then 429s appear (token bucket exhausted).
+
+- [ ] **Step 8: OpenAPI doc**
+
+```bash
+curl -s http://localhost:5001/openapi.json | python -m json.tool | head -50
+```
+Expected: title `Auth Server`, paths include `/connect/token`, `/api/v1/sso/generate-ticket`, `/health`.
+
+- [ ] **Step 9: Tear down**
+
+```bash
+docker compose down -v
+```
+
+- [ ] **Step 10: Final commit**
+
+```bash
+git add -A
+git commit --allow-empty -m "chore: scaffold complete, manual smoke verified" || true
+```
+
+---
+
+## Self-Review Notes
+
+- All spec sections (§3 stack, §4 layout, §5 multi-tenancy, §6 data model, §7 lifecycle, §8 OAuth flows, §9 rate limit, §10 errors, §11 logging, §12 OpenAPI, §13 config, §14 container, §15 CI, §16 lifespan, §17 deps) are covered by named tasks above.
+- No placeholders, "TBD", or "implement later" lines. Each step contains the exact code or command.
+- Method signatures and class names are consistent across phases: `Mediator.send`, `HandlerRegistry.register`, `IssueTokenCommand`, `IssuedTokens`, `TenantContext`, `SigningKey`, `Principal`.
+- `TimestampMixin` is intentionally NOT applied to `RateLimitBucketModel` (high-write hot table; `last_refill` is its time column).
+- The "metadata" SQL column on `users` is mapped as Python attribute `meta` because SQLAlchemy 2 reserves the name.
