@@ -1,8 +1,9 @@
+import base64
+import json
 from collections.abc import Awaitable, Callable
 from uuid import UUID
 
 import structlog
-from authlib.jose import jwt
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
@@ -18,6 +19,26 @@ EXEMPT_PATHS = {
     "/.well-known/jwks",
     "/connect/token",
 }
+
+
+def _unverified_jwt_claim(token: str, name: str) -> str | None:
+    """Read a claim without verifying the signature.
+
+    Safe here only because callers do not trust the result for authorization
+    — signature verification happens later in require_access_token.
+    """
+    try:
+        parts = token.split(".")
+        if len(parts) != 3:
+            return None
+        payload_b64 = parts[1]
+        padding = "=" * (-len(payload_b64) % 4)
+        decoded = base64.urlsafe_b64decode(payload_b64 + padding)
+        claims = json.loads(decoded)
+    except (ValueError, json.JSONDecodeError):
+        return None
+    value = claims.get(name)
+    return str(value) if value is not None else None
 
 
 class TenantMiddleware(BaseHTTPMiddleware):
@@ -47,21 +68,15 @@ class TenantMiddleware(BaseHTTPMiddleware):
         slug = request.headers.get("x-tenant-id")
         if slug:
             return await self._resolver.by_slug(slug)
-        # Fallback: JWT tenant_id claim (unverified — just used to look up tenant;
-        # signature is enforced later by require_access_token).
+        # Fallback: peek at JWT `tenant_id` claim without verifying signature.
+        # Real signature verification happens in require_access_token before
+        # any authorization decision is made.
         authz = request.headers.get("authorization", "")
         if authz.lower().startswith("bearer "):
-            token = authz[7:]
-            try:
-                claims = jwt.decode(
-                    token, key=b"", claims_options={"alg": {"values": ["RS256"]}}
-                )
-            except Exception:
-                return None
-            tid = claims.get("tenant_id")
-            if tid:
+            tid_str = _unverified_jwt_claim(authz[7:], "tenant_id")
+            if tid_str:
                 try:
-                    return await self._resolver.by_id(UUID(tid))
+                    return await self._resolver.by_id(UUID(tid_str))
                 except ValueError:
                     return None
         return None
