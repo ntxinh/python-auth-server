@@ -11,7 +11,7 @@ from app.core.errors.exceptions import (
 )
 from app.core.security.client_auth import authenticate_client
 from app.core.security.password import verify_password
-from app.core.tenancy.context import set_tenant_id, current_tenant_id
+from app.core.tenancy.context import reset_tenant_id, set_tenant_id
 from app.features.auth.application.commands.issue_token import IssueTokenCommand
 from app.features.users.infrastructure.repository import UserRepository
 
@@ -29,7 +29,6 @@ class PasswordGrant:
         try:
             return await self._handle(request, form, tenant)
         finally:
-            from app.core.tenancy.context import reset_tenant_id
             reset_tenant_id(token)
 
     async def _handle(self, request, form, tenant):
